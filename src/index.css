@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile Lottery Ball Radial Lighting */
+.lottery-ball-white {
+  background: radial-gradient(circle at 32% 28%, #ffffff 0%, #f1f5f9 55%, #cbd5e1 100%);
+  box-shadow:
+    inset -3px -4px 8px rgba(15, 23, 42, 0.28),
+    inset 2px 2px 4px rgba(255, 255, 255, 0.9),
+    0 6px 14px -4px rgba(0, 0, 0, 0.55);
+}
+
+.lottery-ball-mega {
+  background: radial-gradient(circle at 32% 28%, #fef08a 0%, #eab308 55%, #a16207 100%);
+  box-shadow:
+    inset -3px -4px 8px rgba(113, 63, 18, 0.45),
+    inset 2px 2px 4px rgba(254, 249, 195, 0.8),
+    0 6px 16px -4px rgba(234, 179, 8, 0.45);
+}
+
+.lottery-ball-power {
+  background: radial-gradient(circle at 32% 28%, #fda4af 0%, #e11d48 52%, #881337 100%);
+  box-shadow:
+    inset -3px -4px 8px rgba(76, 5, 25, 0.5),
+    inset 2px 2px 4px rgba(255, 228, 230, 0.7),
+    0 6px 16px -4px rgba(225, 29, 72, 0.45);
+}
+
+/* Custom Range Input */
+input[type="range"].metric-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+input[type="range"].metric-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #1e293b;
+}
+
+input[type="range"].metric-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: #f8fafc;
+  border: 2px solid #334155;
+  cursor: pointer;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].metric-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

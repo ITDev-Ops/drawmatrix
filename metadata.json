@@ -1,0 +1,6 @@
+{
+  "name": "DrawMetrics",
+  "description": "Historical lottery statistical analysis and weighted number generator dashboard for Mega Millions and Powerball.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
