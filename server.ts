@@ -243,9 +243,30 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`DrawMetrics server listening on http://localhost:${PORT}`);
-  });
+  const listenWithFallback = (initialPort: number, maxRetries = 20) => {
+    let currentPort = initialPort;
+
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRINUSE' && currentPort - initialPort < maxRetries) {
+        console.warn(`Port ${currentPort} is already in use, trying port ${currentPort + 1}...`);
+        currentPort += 1;
+        httpServer.listen(currentPort, '0.0.0.0');
+        return;
+      }
+      console.error(`Failed to bind server on port ${currentPort}:`, err.message);
+      process.exit(1);
+    };
+
+    httpServer.on('error', onError);
+    httpServer.once('listening', () => {
+      httpServer.off('error', onError);
+      console.log(`DrawMetrics server listening on http://localhost:${currentPort}`);
+    });
+
+    httpServer.listen(currentPort, '0.0.0.0');
+  };
+
+  listenWithFallback(PORT);
 }
 
 startServer();
