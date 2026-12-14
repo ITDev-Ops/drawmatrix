@@ -46,7 +46,8 @@ GAME_CONFIGS: dict[str, dict[str, Any]] = {
         "whiteBallMax": 70,
         "bonusBallMax": 24,
         "whiteBallCount": 5,
-        "drawDays": "Tuesday & Friday · 11:00 PM ET",
+        "drawsPerWeek": 2,
+        "drawDays": "Tuesday & Friday · 11:00 PM ET (2 draws/wk)",
         "jackpotOdds": "1 in 290,472,336",
         "overallOdds": "1 in 23",
         "accent": "#EAB308",
@@ -60,7 +61,8 @@ GAME_CONFIGS: dict[str, dict[str, Any]] = {
         "whiteBallMax": 69,
         "bonusBallMax": 26,
         "whiteBallCount": 5,
-        "drawDays": "Monday, Wednesday & Saturday · 10:59 PM ET",
+        "drawsPerWeek": 3,
+        "drawDays": "Monday, Wednesday & Saturday · 10:59 PM ET (3 draws/wk)",
         "jackpotOdds": "1 in 292,201,338",
         "overallOdds": "1 in 24.9",
         "accent": "#E11D48",
@@ -581,6 +583,11 @@ def sync_official_feeds(db: dict[str, Any]) -> tuple[int, int]:
     except Exception:
         pass
 
+    # Automatically lock the single optimal selection for each game's current draw period
+    for gid in ("megamillions", "powerball"):
+        if db["games"][gid]["draws"]:
+            get_or_create_deterministic_pick(db, gid, {})
+
     save_db_best_effort(db)
     return added_mm, added_pb
 
@@ -745,46 +752,252 @@ def compute_analytics(db: dict[str, Any], game_id: str, window: str) -> dict[str
     }
 
 
-def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, analytics: dict[str, Any]) -> dict[str, Any]:
+def _minmax_norm(vals: list[float]) -> list[float]:
+    if not vals:
+        return []
+    lo, hi = min(vals), max(vals)
+    if hi - lo <= 1e-9:
+        return [0.5] * len(vals)
+    return [(v - lo) / (hi - lo) for v in vals]
+
+
+def compute_pattern_recognition(draws: list[dict[str, Any]], max_white: int, max_bonus: int) -> dict[str, Any]:
+    total = max(len(draws), 1)
+    half_life = 18
+    decay = 0.5 ** (1.0 / half_life)
+    low_mid = max_white // 2
+
+    white_ewma = [0.0] * (max_white + 1)
+    bonus_ewma = [0.0] * (max_bonus + 1)
+    delta_counts: Counter[int] = Counter()
+    high_low_counts: Counter[int] = Counter()
+    decade_counts: Counter[int] = Counter()
+    bonus_trans: dict[int, Counter[int]] = defaultdict(Counter)
+    bonus_src_totals: Counter[int] = Counter()
+
+    consec_draws = 0
+    repeat_draws = 0
+    last_digit_sum = 0
+    total_deltas = 0
+
+    for i, d in enumerate(draws):
+        w = decay ** i
+        wb = sorted(n for n in d["whiteBalls"] if 1 <= n <= max_white)
+        bb = d["bonusBall"]
+        for n in wb:
+            white_ewma[n] += w
+        if 1 <= bb <= max_bonus:
+            bonus_ewma[bb] += w
+
+        if len(wb) == 5:
+            has_consec = False
+            for j in range(4):
+                delta = wb[j + 1] - wb[j]
+                delta_counts[delta] += 1
+                total_deltas += 1
+                if delta == 1:
+                    has_consec = True
+            if has_consec:
+                consec_draws += 1
+            high_low_counts[sum(1 for n in wb if n <= low_mid)] += 1
+            decade_counts[len({(n - 1) // 10 for n in wb})] += 1
+            last_digit_sum += len({n % 10 for n in wb})
+
+        if i < len(draws) - 1:
+            prev_d = draws[i + 1]
+            if set(wb).intersection(prev_d["whiteBalls"]):
+                repeat_draws += 1
+            pb = prev_d["bonusBall"]
+            if 1 <= pb <= max_bonus and 1 <= bb <= max_bonus:
+                bonus_src_totals[pb] += 1
+                bonus_trans[pb][bb] += 1
+
+    bonus_markov_raw = [0.0] * (max_bonus + 1)
+    if len(draws) >= 2:
+        latest_b = draws[0]["bonusBall"]
+        tot_b = bonus_src_totals.get(latest_b, 0)
+        if tot_b > 0:
+            for cand, cnt in bonus_trans[latest_b].items():
+                bonus_markov_raw[cand] = cnt / tot_b
+    bm_sum = sum(bonus_markov_raw)
+    bonus_markov = [(v / bm_sum) * max_bonus if bm_sum > 0 else 1.0 for v in bonus_markov_raw]
+
+    delta_denom = max(total_deltas, 1)
+    delta_density = {k: v / delta_denom for k, v in delta_counts.items()}
+    max_delta_density = max(delta_density.values(), default=0.001)
+    high_low_prob = {low: high_low_counts.get(low, 0) / total for low in range(6)}
+    decade_prob = {dec: decade_counts.get(dec, 0) / total for dec in range(1, 6)}
+
+    modal_low = max(range(6), key=lambda k: high_low_counts.get(k, 0))
+    modal_dec = max(range(1, 6), key=lambda k: decade_counts.get(k, 0))
+    top_deltas = [{"delta": d, "count": c, "pct": round((c / delta_denom) * 100, 1)} for d, c in delta_counts.most_common(6)]
+
+    return {
+        "whiteEwma": white_ewma,
+        "bonusEwma": bonus_ewma,
+        "bonusMarkov": bonus_markov,
+        "deltaDensity": delta_density,
+        "maxDeltaDensity": max_delta_density,
+        "highLowProb": high_low_prob,
+        "decadeProb": decade_prob,
+        "topDeltas": top_deltas,
+        "modalHighLow": f"{modal_low} Low / {5 - modal_low} High",
+        "modalDecades": modal_dec,
+        "consecutiveRate": round((consec_draws / total) * 100, 1),
+        "repeatRate": round((repeat_draws / max(len(draws) - 1, 1)) * 100, 1),
+        "avgLastDigits": round(last_digit_sum / total, 2),
+    }
+
+
+def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytics: dict[str, Any]) -> dict[str, Any]:
+    """Computes ONE locked optimal set for the current draw period using ALL previous official draws."""
+    cfg = GAME_CONFIGS[game_id]
     entry = db["games"][game_id]
     picks = entry.setdefault("lockedPeriodPicks", {})
-    period_key = analytics["periodKey"]
+    all_draws = entry["draws"]
+    period_key = all_draws[0]["drawDate"] if all_draws else "initial"
     if period_key in picks:
         return picks[period_key]
 
-    markov_map = {m["number"]: m["Transition Score"] for m in analytics["topMarkov"]}
-    max_count = max((s["count"] for s in analytics["whiteStats"]), default=1) or 1
-    max_ratio = max((s["overdueRatio"] for s in analytics["whiteStats"]), default=1.0) or 1.0
-    max_markov = max(markov_map.values(), default=1) or 1
+    full_analytics = compute_analytics(db, game_id, "all")
+    recent_stats = compute_ball_stats(all_draws[:200], cfg["whiteBallMax"], 5, is_bonus=False)
+    recent_bonus = compute_ball_stats(all_draws[:200], cfg["bonusBallMax"], 1, is_bonus=True)
+    pattern = compute_pattern_recognition(all_draws, cfg["whiteBallMax"], cfg["bonusBallMax"])
 
-    scored = []
-    for s in analytics["whiteStats"]:
-        freq_norm = s["count"] / max_count
-        overdue_norm = min(1.5, s["overdueRatio"]) / max(1.0, max_ratio)
-        markov_norm = markov_map.get(s["number"], 0) / max_markov
-        composite = round((0.42 * freq_norm + 0.35 * overdue_norm + 0.23 * markov_norm) * 100, 1)
-        scored.append((composite, s))
-    scored.sort(key=lambda x: (-x[0], x[1]["number"]))
-    chosen_white = sorted(s["number"] for _, s in scored[:5])
+    # Co-occurrence maps across all previous draws
+    pair_counts: Counter[tuple[int, int]] = Counter()
+    triplet_counts: Counter[tuple[int, int, int]] = Counter()
+    pair_degree: Counter[int] = Counter()
+    for d in all_draws:
+        wb = sorted(n for n in d["whiteBalls"] if 1 <= n <= cfg["whiteBallMax"])
+        for a, b in itertools.combinations(wb, 2):
+            pair_counts[(a, b)] += 1
+            pair_degree[a] += 1
+            pair_degree[b] += 1
+        for t in itertools.combinations(wb, 3):
+            triplet_counts[t] += 1
 
-    max_b_count = max((s["count"] for s in analytics["bonusStats"]), default=1) or 1
-    b_scored = [
-        (round((0.5 * (s["count"] / max_b_count) + 0.5 * min(1.5, s["overdueRatio"]) / 1.5) * 100, 1), s)
-        for s in analytics["bonusStats"]
-    ]
-    b_scored.sort(key=lambda x: (-x[0], x[1]["number"]))
-    chosen_bonus = b_scored[0][1]["number"]
+    markov_map = {m["number"]: m["Transition Score"] for m in full_analytics["topMarkov"]}
+    white_all = full_analytics["whiteStats"]
+    all_freq_n = _minmax_norm([float(s["count"]) for s in white_all])
+    rec_freq_n = _minmax_norm([float(s["count"]) for s in recent_stats])
+    ewma_n = _minmax_norm([pattern["whiteEwma"][s["number"]] for s in white_all])
+    overdue_n = _minmax_norm([min(float(s["overdueRatio"]), 3.0) for s in white_all])
+    markov_n = _minmax_norm([float(markov_map.get(s["number"], 0)) for s in white_all])
+    central_n = _minmax_norm([float(pair_degree.get(s["number"], 0)) for s in white_all])
 
-    odd_c = sum(1 for n in chosen_white if n % 2 == 1)
+    white_comp: dict[int, float] = {}
+    scored_white = []
+    for idx, s in enumerate(white_all):
+        sc = (
+            0.22 * all_freq_n[idx]
+            + 0.16 * rec_freq_n[idx]
+            + 0.16 * ewma_n[idx]
+            + 0.18 * overdue_n[idx]
+            + 0.17 * markov_n[idx]
+            + 0.11 * central_n[idx]
+        )
+        white_comp[s["number"]] = sc
+        scored_white.append((sc, s["number"]))
+    scored_white.sort(key=lambda x: (-x[0], x[1]))
+
+    # Zone-balanced top-18 candidate pool -> exhaustive C(18, 5) = 8,568 evaluation
+    zone_size = math.ceil(cfg["whiteBallMax"] / 5)
+    cand_set: set[int] = set()
+    for z in range(5):
+        z_min, z_max = z * zone_size + 1, min(cfg["whiteBallMax"], (z + 1) * zone_size)
+        for _, num in [x for x in scored_white if z_min <= x[1] <= z_max][:3]:
+            cand_set.add(num)
+    for _, num in scored_white:
+        if len(cand_set) >= 18:
+            break
+        cand_set.add(num)
+    candidates = sorted(cand_set)
+
+    pos_medians = [p["median_val"] for p in full_analytics["posStats"]] or [12, 24, 35, 47, 59]
+    exp_sum = (cfg["whiteBallMax"] + 1) * 2.5
+    low_mid = cfg["whiteBallMax"] // 2
+    max_pair = max(pair_counts.values(), default=1) or 1
+    max_trip = max(triplet_counts.values(), default=1) or 1
+    max_hl = max(pattern["highLowProb"].values(), default=0.01) or 0.01
+    max_dec = max(pattern["decadeProb"].values(), default=0.01) or 0.01
+    latest_set = set(all_draws[0]["whiteBalls"]) if all_draws else set()
+
+    best_combo = candidates[:5]
+    best_score = -1e9
+    for combo in itertools.combinations(candidates, 5):
+        ind_mean = sum(white_comp[n] for n in combo) / 5.0
+        p_sum = sum(pair_counts.get(p, 0) for p in itertools.combinations(combo, 2))
+        t_sum = sum(triplet_counts.get(t, 0) for t in itertools.combinations(combo, 3))
+        co_score = 0.7 * (p_sum / (10 * max_pair)) + 0.3 * (t_sum / (10 * max_trip))
+
+        consec_c = 0
+        d_sum = 0.0
+        for j in range(4):
+            delta = combo[j + 1] - combo[j]
+            if delta == 1:
+                consec_c += 1
+            d_sum += pattern["deltaDensity"].get(delta, 0.0) / pattern["maxDeltaDensity"]
+        delta_score = d_sum / 4.0
+
+        pos_err = sum(abs(combo[j] - pos_medians[j]) / cfg["whiteBallMax"] for j in range(5))
+        pos_score = max(0.0, 1.0 - pos_err / 1.5)
+        sum_score = max(0.0, 1.0 - abs(sum(combo) - exp_sum) / 85.0)
+        odd_c = sum(1 for n in combo if n % 2 == 1)
+        parity_score = 1.0 if odd_c in (2, 3) else (0.55 if odd_c in (1, 4) else 0.15)
+        low_c = sum(1 for n in combo if n <= low_mid)
+        hl_score = pattern["highLowProb"].get(low_c, 0.0) / max_hl
+        dec_score = pattern["decadeProb"].get(len({(n - 1) // 10 for n in combo}), 0.0) / max_dec
+        uniq_ld = len({n % 10 for n in combo})
+        ld_score = 1.0 if uniq_ld >= 4 else (0.6 if uniq_ld == 3 else 0.2)
+        rep_c = sum(1 for n in combo if n in latest_set)
+        penalty = (0.12 if consec_c >= 2 else 0.0) + (0.10 if rep_c >= 3 else 0.0)
+
+        tot = (
+            0.34 * ind_mean
+            + 0.12 * co_score
+            + 0.12 * delta_score
+            + 0.11 * pos_score
+            + 0.09 * sum_score
+            + 0.07 * parity_score
+            + 0.06 * hl_score
+            + 0.05 * dec_score
+            + 0.04 * ld_score
+            - penalty
+        )
+        if tot > best_score:
+            best_score = tot
+            best_combo = list(combo)
+
+    # Bonus ball optimization (frequency + recent + EWMA + overdue + bonus Markov)
+    b_all = full_analytics["bonusStats"]
+    b_all_n = _minmax_norm([float(s["count"]) for s in b_all])
+    b_rec_n = _minmax_norm([float(s["count"]) for s in recent_bonus])
+    b_ewma_n = _minmax_norm([pattern["bonusEwma"][s["number"]] for s in b_all])
+    b_over_n = _minmax_norm([min(float(s["overdueRatio"]), 3.0) for s in b_all])
+    b_mk_n = _minmax_norm([pattern["bonusMarkov"][s["number"]] for s in b_all])
+
+    best_bonus = 1
+    best_b_score = -1e9
+    for idx, s in enumerate(b_all):
+        bsc = 0.26 * b_all_n[idx] + 0.18 * b_rec_n[idx] + 0.18 * b_ewma_n[idx] + 0.20 * b_over_n[idx] + 0.18 * b_mk_n[idx]
+        if bsc > best_b_score:
+            best_b_score = bsc
+            best_bonus = s["number"]
+
+    odd_c = sum(1 for n in best_combo if n % 2 == 1)
+    align_score = round(min(99.9, max(50.0, (0.75 * best_score + 0.25 * best_b_score) * 100.0)), 1)
+    next_draw = compute_next_draw_date(game_id, period_key)
     pick = {
         "periodKey": period_key,
-        "whiteBalls": chosen_white,
-        "bonusBall": chosen_bonus,
-        "sum": sum(chosen_white),
+        "nextDrawDate": next_draw,
+        "whiteBalls": best_combo,
+        "bonusBall": best_bonus,
+        "sum": sum(best_combo),
         "oddCount": odd_c,
         "evenCount": 5 - odd_c,
-        "drawsAnalyzed": analytics["totalAnalyzed"],
-        "empiricalAlignmentScore": round(sum(c for c, _ in scored[:5]) / 5, 1),
+        "drawsAnalyzed": len(all_draws),
+        "empiricalAlignmentScore": align_score,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
     }
     picks[period_key] = pick
@@ -972,11 +1185,16 @@ def render_game_section(db: dict[str, Any], game_id: str) -> None:
     st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
 
     # Generators Row: Deterministic Period Lock + AI Period Synthesis
+    pattern_profile = compute_pattern_recognition(analytics["draws"], cfg["whiteBallMax"], cfg["bonusBallMax"])
     gen_col, ai_col = st.columns(2)
     with gen_col:
         with st.container(border=True):
-            st.markdown("#### Current Draw Period Selection")
-            st.caption("Deterministic single combination locked for the current draw period across frequency, gap ratio, and Markov signals.")
+            st.markdown(f"#### Current Draw Period Selection ({cfg['drawsPerWeek']}x/week cadence)")
+            st.caption(
+                f"Pattern-recognition optimizer across all {analytics['totalStored']:,} prior draws "
+                f"(EWMA recency, delta spacing, decade spread, high/low, Markov & pair/triplet synergy). "
+                f"Strictly locks 1 optimal draw per period ({cfg['drawsPerWeek']} draws/wk)."
+            )
             existing_pick = db["games"][game_id].get("lockedPeriodPicks", {}).get(analytics["periodKey"])
             if st.button(
                 f"Generate {cfg['name']}" if not existing_pick else f"{cfg['name']} Locked for Period",
@@ -993,8 +1211,44 @@ def render_game_section(db: dict[str, Any], game_id: str) -> None:
                 )
                 st.caption(
                     f"Sum {existing_pick['sum']} · {existing_pick['oddCount']}O / {existing_pick['evenCount']}E · "
-                    f"Alignment {existing_pick.get('empiricalAlignmentScore', '—')}/100 · Target draw {analytics['nextDraw'] or 'next'}"
+                    f"Alignment {existing_pick.get('empiricalAlignmentScore', '—')}/100 · "
+                    f"Target draw {existing_pick.get('nextDrawDate') or analytics['nextDraw'] or 'next'} "
+                    f"(from {existing_pick.get('drawsAnalyzed', analytics['totalStored']):,} prior draws)"
                 )
+
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Top Delta Gaps", ", ".join(f"+{d['delta']}" for d in pattern_profile["topDeltas"][:3]))
+            p2.metric("Modal High/Low", pattern_profile["modalHighLow"])
+            p3.metric("Decade Spread", f"{pattern_profile['modalDecades']} decades")
+
+            # Sequential per-period history table
+            all_picks = sorted(
+                db["games"][game_id].get("lockedPeriodPicks", {}).values(),
+                key=lambda x: x.get("periodKey", ""),
+                reverse=True,
+            )
+            if all_picks:
+                draws_by_date = {d["drawDate"]: d for d in db["games"][game_id]["draws"]}
+                hist_rows = []
+                for pk in all_picks[:6]:
+                    tgt = pk.get("nextDrawDate") or compute_next_draw_date(game_id, pk.get("periodKey"))
+                    act = draws_by_date.get(tgt) if tgt else None
+                    outcome = (
+                        f"{len(set(pk['whiteBalls']).intersection(act['whiteBalls']))}/5"
+                        + (" + Bonus" if pk["bonusBall"] == act["bonusBall"] else "")
+                        if act
+                        else "Pending draw"
+                    )
+                    hist_rows.append(
+                        {
+                            "Target Draw": tgt or "—",
+                            "Locked Optimal Set": " ".join(f"{n:02d}" for n in pk["whiteBalls"]) + f" + {pk['bonusBall']:02d}",
+                            "Prior Draws": pk.get("drawsAnalyzed", 0),
+                            "Outcome": outcome,
+                        }
+                    )
+                st.caption(f"Sequential Per-Period Outcomes ({cfg['drawsPerWeek']} locked draws/week)")
+                st.dataframe(pd.DataFrame(hist_rows), hide_index=True, use_container_width=True)
 
     with ai_col:
         with st.container(border=True):

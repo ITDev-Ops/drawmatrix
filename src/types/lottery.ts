@@ -16,6 +16,7 @@ export interface GameConfig {
   whiteBallMax: number;
   bonusBallMax: number;
   whiteBallCount: number;
+  drawsPerWeek: number;
   drawDays: string;
   jackpotOdds: string;
   overallOdds: string;
@@ -116,6 +117,32 @@ export interface GameSummaryCardData {
   lastSyncedAt: string;
 }
 
+export interface PatternRecognitionProfile {
+  ewmaHalfLifeDraws: number;
+  topDeltaSpacings: Array<{ delta: number; count: number; percentage: number }>;
+  modalHighLowSplit: string;
+  highLowDistribution: Array<{ label: string; count: number; percentage: number }>;
+  modalDecadeSpread: number;
+  decadeSpreadDistribution: Array<{ decades: number; count: number; percentage: number }>;
+  consecutivePairRate: number; // % of draws containing at least one consecutive pair
+  repeatFromPrevDrawRate: number; // % of draws repeating >= 1 white ball from previous draw
+  avgUniqueLastDigits: number;
+  bonusMarkovTop: Array<{ number: number; score: number }>;
+}
+
+export interface PeriodHistoryEntry {
+  periodKey: string;
+  targetDrawDate: string | null;
+  drawsAnalyzed: number;
+  whiteBalls: number[];
+  bonusBall: number;
+  empiricalAlignmentScore: number;
+  generatedAt: string;
+  actualDraw?: LotteryDraw | null;
+  matchedWhiteCount?: number;
+  matchedBonus?: boolean;
+}
+
 export interface GameAnalytics {
   summary: GameSummaryCardData;
   window: LookbackWindow;
@@ -132,10 +159,12 @@ export interface GameAnalytics {
   markovTopCandidates: MarkovTransition[];
   sumDistribution: SumDistributionBucket[];
   oddEvenSplit: Array<{ label: string; count: number; percentage: number }>;
+  patternProfile: PatternRecognitionProfile;
   recentDraws: LotteryDraw[];
   currentPeriodKey: string;
   nextDrawDate: string | null;
   lockedPeriodSelection: LockedPeriodSelection | null;
+  periodPickHistory: PeriodHistoryEntry[];
   lockedAiSyntheses: Partial<Record<LookbackWindow, AiPeriodSynthesisResult>>;
 }
 

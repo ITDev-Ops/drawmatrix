@@ -13,6 +13,8 @@ import type {
   LotteryDraw,
   MarkovTransition,
   NumberStat,
+  PatternRecognitionProfile,
+  PeriodHistoryEntry,
   PositionalStat,
   SumDistributionBucket,
 } from '../src/types/lottery.ts';
@@ -116,6 +118,7 @@ function computeCoOccurrences(
   topPairs: CoOccurrencePair[];
   topTriplets: CoOccurrenceTriplet[];
   pairCountMap: Map<string, number>;
+  tripletCountMap: Map<string, number>;
 } {
   const pairCounts = new Map<
     string,
@@ -187,7 +190,14 @@ function computeCoOccurrences(
       lastSeenDate: item.lastSeenDate,
     }));
 
-  return { topPairs, topTriplets, pairCountMap };
+  return {
+    topPairs,
+    topTriplets,
+    pairCountMap,
+    tripletCountMap: new Map(
+      Array.from(tripletCounts.entries()).map(([k, v]) => [k, v.count])
+    ),
+  };
 }
 
 function computePositionalStats(draws: LotteryDraw[], maxWhite: number): PositionalStat[] {
@@ -358,6 +368,243 @@ export function getCurrentPeriodKey(db: LotteryDatabase, gameId: GameId): string
   return db.games[gameId].draws[0]?.drawDate ?? 'initial';
 }
 
+interface PatternRecognitionInternal {
+  profile: PatternRecognitionProfile;
+  whiteEwma: number[];
+  bonusEwma: number[];
+  bonusMarkovScores: number[];
+  deltaDensity: Map<number, number>;
+  maxDeltaDensity: number;
+  highLowProb: Map<number, number>; // key = lowCount (0..5)
+  decadeProb: Map<number, number>; // key = distinct decades (1..5)
+}
+
+function computePatternRecognition(
+  draws: LotteryDraw[],
+  maxWhite: number,
+  maxBonus: number
+): PatternRecognitionInternal {
+  const totalDraws = Math.max(draws.length, 1);
+  const halfLife = 18;
+  const decay = Math.pow(0.5, 1 / halfLife); // ~0.9622 per draw
+
+  const whiteEwma = new Array<number>(maxWhite + 1).fill(0);
+  const bonusEwma = new Array<number>(maxBonus + 1).fill(0);
+  const deltaCounts = new Map<number, number>();
+  const highLowCounts = new Map<number, number>();
+  const decadeCounts = new Map<number, number>();
+
+  const lowMidpoint = Math.floor(maxWhite / 2);
+  let consecutiveDraws = 0;
+  let repeatDraws = 0;
+  let uniqueLastDigitTotal = 0;
+  let totalDeltas = 0;
+
+  // Bonus-ball 1st-order Markov transition matrix
+  const bonusTransitions = new Map<number, Map<number, number>>();
+  const bonusSourceTotals = new Map<number, number>();
+
+  for (let i = 0; i < draws.length; i++) {
+    const draw = draws[i];
+    const weight = Math.pow(decay, i);
+    const sorted = draw.whiteBalls
+      .filter((n) => n >= 1 && n <= maxWhite)
+      .sort((a, b) => a - b);
+
+    for (const num of sorted) {
+      whiteEwma[num] += weight;
+    }
+    if (draw.bonusBall >= 1 && draw.bonusBall <= maxBonus) {
+      bonusEwma[draw.bonusBall] += weight;
+    }
+
+    if (sorted.length === 5) {
+      // Delta spacing & consecutive-pair check
+      let hasConsecutive = false;
+      for (let j = 0; j < 4; j++) {
+        const delta = sorted[j + 1] - sorted[j];
+        deltaCounts.set(delta, (deltaCounts.get(delta) ?? 0) + 1);
+        totalDeltas += 1;
+        if (delta === 1) hasConsecutive = true;
+      }
+      if (hasConsecutive) consecutiveDraws += 1;
+
+      // High / Low split
+      const lowCount = sorted.filter((n) => n <= lowMidpoint).length;
+      highLowCounts.set(lowCount, (highLowCounts.get(lowCount) ?? 0) + 1);
+
+      // Decade spread (1-10, 11-20, ..., 61-70)
+      const decades = new Set(sorted.map((n) => Math.floor((n - 1) / 10))).size;
+      decadeCounts.set(decades, (decadeCounts.get(decades) ?? 0) + 1);
+
+      // Last-digit diversity
+      const uniqueEndings = new Set(sorted.map((n) => n % 10)).size;
+      uniqueLastDigitTotal += uniqueEndings;
+    }
+
+    // Repeat from immediately preceding draw + bonus Markov transitions
+    if (i < draws.length - 1) {
+      const prevDraw = draws[i + 1];
+      const prevSet = new Set(prevDraw.whiteBalls);
+      if (sorted.some((n) => prevSet.has(n))) {
+        repeatDraws += 1;
+      }
+
+      const prevBonus = prevDraw.bonusBall;
+      const nextBonus = draw.bonusBall;
+      if (prevBonus >= 1 && prevBonus <= maxBonus && nextBonus >= 1 && nextBonus <= maxBonus) {
+        bonusSourceTotals.set(prevBonus, (bonusSourceTotals.get(prevBonus) ?? 0) + 1);
+        let nextMap = bonusTransitions.get(prevBonus);
+        if (!nextMap) {
+          nextMap = new Map<number, number>();
+          bonusTransitions.set(prevBonus, nextMap);
+        }
+        nextMap.set(nextBonus, (nextMap.get(nextBonus) ?? 0) + 1);
+      }
+    }
+  }
+
+  // Compute bonus Markov probabilities conditioned on latest draw's bonus ball
+  const bonusMarkovRaw = new Array<number>(maxBonus + 1).fill(0);
+  if (draws.length >= 2) {
+    const latestBonus = draws[0].bonusBall;
+    const nextMap = bonusTransitions.get(latestBonus);
+    const totalFromLatest = bonusSourceTotals.get(latestBonus) ?? 0;
+    if (nextMap && totalFromLatest > 0) {
+      for (const [cand, cnt] of nextMap.entries()) {
+        bonusMarkovRaw[cand] = cnt / totalFromLatest;
+      }
+    }
+  }
+  const bonusMarkovSum = bonusMarkovRaw.reduce((a, b) => a + b, 0);
+  const bonusMarkovScores = bonusMarkovRaw.map((v) =>
+    bonusMarkovSum > 0 ? (v / bonusMarkovSum) * maxBonus : 1
+  );
+
+  const bonusMarkovTop = Array.from({ length: maxBonus }, (_, idx) => ({
+    number: idx + 1,
+    score: Number(bonusMarkovScores[idx + 1].toFixed(3)),
+  }))
+    .sort((a, b) => b.score - a.score || a.number - b.number)
+    .slice(0, 6);
+
+  // Delta density map
+  const deltaDenom = Math.max(totalDeltas, 1);
+  const deltaDensity = new Map<number, number>();
+  let maxDeltaDensity = 0.001;
+  for (const [delta, count] of deltaCounts.entries()) {
+    const p = count / deltaDenom;
+    deltaDensity.set(delta, p);
+    if (p > maxDeltaDensity) maxDeltaDensity = p;
+  }
+
+  const topDeltaSpacings = Array.from(deltaCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .slice(0, 8)
+    .map(([delta, count]) => ({
+      delta,
+      count,
+      percentage: Number(((count / deltaDenom) * 100).toFixed(1)),
+    }));
+
+  // High / Low distribution
+  const highLowProb = new Map<number, number>();
+  const highLowDistribution: Array<{ label: string; count: number; percentage: number }> = [];
+  let modalHighLowSplit = '3 Low / 2 High';
+  let modalHighLowCount = -1;
+  for (let low = 5; low >= 0; low--) {
+    const count = highLowCounts.get(low) ?? 0;
+    const high = 5 - low;
+    const label = `${low} Low / ${high} High`;
+    highLowProb.set(low, count / totalDraws);
+    highLowDistribution.push({
+      label,
+      count,
+      percentage: Number(((count / totalDraws) * 100).toFixed(1)),
+    });
+    if (count > modalHighLowCount) {
+      modalHighLowCount = count;
+      modalHighLowSplit = label;
+    }
+  }
+
+  // Decade spread distribution
+  const decadeProb = new Map<number, number>();
+  const decadeSpreadDistribution: Array<{ decades: number; count: number; percentage: number }> = [];
+  let modalDecadeSpread = 4;
+  let modalDecadeCount = -1;
+  for (let dec = 1; dec <= 5; dec++) {
+    const count = decadeCounts.get(dec) ?? 0;
+    decadeProb.set(dec, count / totalDraws);
+    decadeSpreadDistribution.push({
+      decades: dec,
+      count,
+      percentage: Number(((count / totalDraws) * 100).toFixed(1)),
+    });
+    if (count > modalDecadeCount) {
+      modalDecadeCount = count;
+      modalDecadeSpread = dec;
+    }
+  }
+
+  const transitionsCount = Math.max(draws.length - 1, 1);
+
+  return {
+    profile: {
+      ewmaHalfLifeDraws: halfLife,
+      topDeltaSpacings,
+      modalHighLowSplit,
+      highLowDistribution,
+      modalDecadeSpread,
+      decadeSpreadDistribution,
+      consecutivePairRate: Number(((consecutiveDraws / totalDraws) * 100).toFixed(1)),
+      repeatFromPrevDrawRate: Number(((repeatDraws / transitionsCount) * 100).toFixed(1)),
+      avgUniqueLastDigits: Number((uniqueLastDigitTotal / totalDraws).toFixed(2)),
+      bonusMarkovTop,
+    },
+    whiteEwma,
+    bonusEwma,
+    bonusMarkovScores,
+    deltaDensity,
+    maxDeltaDensity,
+    highLowProb,
+    decadeProb,
+  };
+}
+
+function buildPeriodPickHistory(db: LotteryDatabase, gameId: GameId): PeriodHistoryEntry[] {
+  const entry = db.games[gameId];
+  const picks = entry.lockedPeriodPicks ?? {};
+  const drawsByDate = new Map(entry.draws.map((d) => [d.drawDate, d]));
+
+  return Object.values(picks)
+    .sort((a, b) => b.periodKey.localeCompare(a.periodKey))
+    .slice(0, 12)
+    .map((pick) => {
+      const targetDate = pick.nextDrawDate ?? computeNextDrawDate(gameId, pick.periodKey);
+      const actualDraw = targetDate ? (drawsByDate.get(targetDate) ?? null) : null;
+      let matchedWhiteCount: number | undefined;
+      let matchedBonus: boolean | undefined;
+      if (actualDraw) {
+        const actualSet = new Set(actualDraw.whiteBalls);
+        matchedWhiteCount = pick.whiteBalls.filter((n) => actualSet.has(n)).length;
+        matchedBonus = pick.bonusBall === actualDraw.bonusBall;
+      }
+      return {
+        periodKey: pick.periodKey,
+        targetDrawDate: targetDate,
+        drawsAnalyzed: pick.drawsAnalyzed,
+        whiteBalls: pick.whiteBalls,
+        bonusBall: pick.bonusBall,
+        empiricalAlignmentScore: pick.empiricalAlignmentScore,
+        generatedAt: pick.generatedAt,
+        actualDraw,
+        matchedWhiteCount,
+        matchedBonus,
+      };
+    });
+}
+
 export function buildGameSummary(
   db: LotteryDatabase,
   gameId: GameId,
@@ -440,6 +687,11 @@ export function computeGameAnalytics(
   const positionalStats = computePositionalStats(draws, config.whiteBallMax);
   const { topCandidates: markovTopCandidates } = computeMarkovScores(draws, config.whiteBallMax);
   const { sumDistribution, oddEvenSplit } = computeSumAndParity(draws);
+  const { profile: patternProfile } = computePatternRecognition(
+    draws,
+    config.whiteBallMax,
+    config.bonusBallMax
+  );
 
   const currentPeriodKey = getCurrentPeriodKey(db, gameId);
   const nextDrawDate = computeNextDrawDate(
@@ -449,6 +701,7 @@ export function computeGameAnalytics(
   );
 
   const lockedPeriodSelection = entry.lockedPeriodPicks?.[currentPeriodKey] ?? null;
+  const periodPickHistory = buildPeriodPickHistory(db, gameId);
 
   const lockedAiSyntheses: Partial<Record<LookbackWindow, AiPeriodSynthesisResult>> = {};
   const aiMap = entry.aiPeriodPicks ?? {};
@@ -475,10 +728,12 @@ export function computeGameAnalytics(
     markovTopCandidates,
     sumDistribution,
     oddEvenSplit,
+    patternProfile,
     recentDraws: entry.draws.slice(0, 20),
     currentPeriodKey,
     nextDrawDate,
     lockedPeriodSelection,
+    periodPickHistory,
     lockedAiSyntheses,
   };
 }
@@ -491,12 +746,17 @@ function minMaxNormalize(values: number[]): number[] {
 }
 
 /**
- * Deterministic Multi-Signal Period Optimizer:
- * Evaluates every active ball across all statistical tools (historical frequency,
- * recent-200 momentum, overdue gap ratio, Markov transition index from latest draw,
- * and pair co-occurrence centrality), then exhaustively scores all C(16, 5) = 4,368
- * candidate 5-ball sets for pair synergy, sorted positional median fit, modal sum window,
- * and odd/even balance to produce ONE deterministic combination per draw period.
+ * Deterministic Multi-Layer Pattern Recognition Period Optimizer:
+ * Evaluates every active ball across all previous historical draws using:
+ *   1. Full-history frequency + EWMA recency decay (half-life 18 draws) + Last-200 momentum
+ *   2. Overdue gap ratio + 1st-order Markov transition probabilities + pair centrality
+ * Then exhaustively scores all C(18, 5) = 8,568 zone-balanced combinations for:
+ *   - Individual composite score, Pair & Triplet co-occurrence synergy
+ *   - Empirical Delta-Spacing density (adjacent gaps d1..d4)
+ *   - Sorted positional medians, Decade-group spread, High/Low balance
+ *   - Modal sum distribution, Odd/Even parity, Last-digit diversity
+ *   - Calibrated consecutive-pair and repeat-from-previous-draw affinity
+ * Locks strictly ONE optimal combination per official draw period (2x/wk MM, 3x/wk PB).
  */
 function computeDeterministicPeriodSelection(
   db: LotteryDatabase,
@@ -528,9 +788,10 @@ function computeDeterministicPeriodSelection(
   const bonusAll = computeBallStats(allDraws, config.bonusBallMax, 1, (d) => [d.bonusBall]);
   const bonusRecent = computeBallStats(recentDraws, config.bonusBallMax, 1, (d) => [d.bonusBall]);
 
-  const { pairCountMap } = computeCoOccurrences(allDraws, config.whiteBallMax);
+  const { pairCountMap, tripletCountMap } = computeCoOccurrences(allDraws, config.whiteBallMax);
   const positionalStats = computePositionalStats(allDraws, config.whiteBallMax);
   const { scores: markovScores } = computeMarkovScores(allDraws, config.whiteBallMax);
+  const pattern = computePatternRecognition(allDraws, config.whiteBallMax, config.bonusBallMax);
 
   // Pair centrality per white ball
   const pairDegree = new Array<number>(config.whiteBallMax + 1).fill(0);
@@ -544,7 +805,7 @@ function computeDeterministicPeriodSelection(
 
   const allFreqNorm = minMaxNormalize(whiteAll.map((s) => s.count));
   const recentFreqNorm = minMaxNormalize(whiteRecent.map((s) => s.count));
-  // Cap overdue ratio smoothly at 3.0 so extreme anomalies don't overwhelm balanced alignment
+  const ewmaNorm = minMaxNormalize(whiteAll.map((s) => pattern.whiteEwma[s.number] ?? 0));
   const overdueNorm = minMaxNormalize(whiteAll.map((s) => Math.min(s.overdueRatio, 3.0)));
   const markovNorm = minMaxNormalize(whiteAll.map((s) => markovScores[s.number] ?? 1));
   const centralityNorm = minMaxNormalize(whiteAll.map((s) => pairDegree[s.number]));
@@ -552,38 +813,43 @@ function computeDeterministicPeriodSelection(
   const whiteComposite = new Map<number, number>();
   const scoredWhite = whiteAll.map((stat, idx) => {
     const score =
-      0.3 * allFreqNorm[idx] +
-      0.2 * recentFreqNorm[idx] +
-      0.2 * overdueNorm[idx] +
-      0.18 * markovNorm[idx] +
-      0.12 * centralityNorm[idx];
+      0.22 * allFreqNorm[idx] +
+      0.16 * recentFreqNorm[idx] +
+      0.16 * ewmaNorm[idx] +
+      0.18 * overdueNorm[idx] +
+      0.17 * markovNorm[idx] +
+      0.11 * centralityNorm[idx];
     whiteComposite.set(stat.number, score);
     return { number: stat.number, score, stat };
   });
 
-  // Select a diverse deterministic top-16 candidate pool spanning all positional buckets
+  // Select a diverse deterministic top-18 candidate pool spanning all 5 positional zones
   const sortedByScore = [...scoredWhite].sort((a, b) => b.score - a.score || a.number - b.number);
   const candidateSet = new Set<number>();
 
-  // Guarantee coverage across all 5 positional zones (low to high)
   const zoneSize = Math.ceil(config.whiteBallMax / 5);
   for (let z = 0; z < 5; z++) {
     const zMin = z * zoneSize + 1;
     const zMax = Math.min(config.whiteBallMax, (z + 1) * zoneSize);
     const topInZone = sortedByScore
       .filter((item) => item.number >= zMin && item.number <= zMax)
-      .slice(0, 2);
+      .slice(0, 3);
     for (const item of topInZone) candidateSet.add(item.number);
   }
   for (const item of sortedByScore) {
-    if (candidateSet.size >= 16) break;
+    if (candidateSet.size >= 18) break;
     candidateSet.add(item.number);
   }
 
   const candidates = Array.from(candidateSet).sort((a, b) => a - b);
   const posMedians = positionalStats.map((p) => p.median);
-  const expectedSumCenter = (config.whiteBallMax + 1) * 2.5; // Empirical bell-curve center (~177.5)
+  const expectedSumCenter = (config.whiteBallMax + 1) * 2.5;
+  const lowMidpoint = Math.floor(config.whiteBallMax / 2);
   const maxPairObserved = Math.max(1, ...pairCountMap.values());
+  const maxTripletObserved = Math.max(1, ...tripletCountMap.values());
+  const maxHighLowProb = Math.max(0.01, ...pattern.highLowProb.values());
+  const maxDecadeProb = Math.max(0.01, ...pattern.decadeProb.values());
+  const latestWhiteSet = new Set(allDraws[0]?.whiteBalls ?? []);
 
   let bestCombo: number[] = candidates.slice(0, 5);
   let bestScore = -Infinity;
@@ -596,41 +862,80 @@ function computeDeterministicPeriodSelection(
           for (let m = l + 1; m < n; m++) {
             const combo = [candidates[i], candidates[j], candidates[k], candidates[l], candidates[m]];
 
-            // 1. Individual composite scores (mean in [0, 1])
+            // 1. Individual composite scores (frequency + EWMA + overdue + Markov + centrality)
             const indMean =
               combo.reduce((acc, num) => acc + (whiteComposite.get(num) ?? 0), 0) / 5;
 
-            // 2. Pair co-occurrence synergy across all 10 pairs in the 5-ball set
+            // 2. Pair & Triplet co-occurrence synergy
             let pairSum = 0;
+            let tripletSum = 0;
             for (let a = 0; a < 5; a++) {
               for (let b = a + 1; b < 5; b++) {
                 pairSum += pairCountMap.get(`${combo[a]}-${combo[b]}`) ?? 0;
+                for (let c = b + 1; c < 5; c++) {
+                  tripletSum += tripletCountMap.get(`${combo[a]}-${combo[b]}-${combo[c]}`) ?? 0;
+                }
               }
             }
-            const pairScore = pairSum / (10 * maxPairObserved);
+            const coOccurScore =
+              0.7 * (pairSum / (10 * maxPairObserved)) +
+              0.3 * (tripletSum / (10 * maxTripletObserved));
 
-            // 3. Sorted positional median alignment (1 = exact median match, decays smoothly)
+            // 3. Delta-spacing pattern density (adjacent sorted gaps d1..d4)
+            let deltaScoreSum = 0;
+            let consecutiveCount = 0;
+            for (let p = 0; p < 4; p++) {
+              const delta = combo[p + 1] - combo[p];
+              if (delta === 1) consecutiveCount += 1;
+              deltaScoreSum += (pattern.deltaDensity.get(delta) ?? 0) / pattern.maxDeltaDensity;
+            }
+            const deltaScore = deltaScoreSum / 4;
+
+            // 4. Sorted positional median alignment
             let posErr = 0;
             for (let p = 0; p < 5; p++) {
               posErr += Math.abs(combo[p] - posMedians[p]) / config.whiteBallMax;
             }
             const posScore = Math.max(0, 1 - posErr / 1.5);
 
-            // 4. Sum distribution alignment (peak near empirical bell-curve center)
+            // 5. Sum distribution alignment
             const sum = combo[0] + combo[1] + combo[2] + combo[3] + combo[4];
             const sumScore = Math.max(0, 1 - Math.abs(sum - expectedSumCenter) / 85);
 
-            // 5. Odd/Even parity alignment (3O/2E or 2O/3E accounts for ~65% of historical draws)
+            // 6. Odd/Even parity + High/Low balance
             let oddCount = 0;
-            for (const num of combo) if (num % 2 === 1) oddCount += 1;
-            const parityScore = oddCount === 2 || oddCount === 3 ? 1 : oddCount === 1 || oddCount === 4 ? 0.55 : 0.15;
+            let lowCount = 0;
+            for (const num of combo) {
+              if (num % 2 === 1) oddCount += 1;
+              if (num <= lowMidpoint) lowCount += 1;
+            }
+            const parityScore =
+              oddCount === 2 || oddCount === 3 ? 1 : oddCount === 1 || oddCount === 4 ? 0.55 : 0.15;
+            const highLowScore = (pattern.highLowProb.get(lowCount) ?? 0) / maxHighLowProb;
+
+            // 7. Decade spread + Last-digit diversity + Repeat/Consecutive calibration
+            const distinctDecades = new Set(combo.map((num) => Math.floor((num - 1) / 10))).size;
+            const decadeScore = (pattern.decadeProb.get(distinctDecades) ?? 0) / maxDecadeProb;
+
+            const uniqueLastDigits = new Set(combo.map((num) => num % 10)).size;
+            const lastDigitScore = uniqueLastDigits >= 4 ? 1 : uniqueLastDigits === 3 ? 0.6 : 0.2;
+
+            // Penalize extreme clustering (>=2 consecutive pairs or >=3 repeats from previous draw)
+            const repeatCount = combo.filter((num) => latestWhiteSet.has(num)).length;
+            const structurePenalty =
+              (consecutiveCount >= 2 ? 0.12 : 0) + (repeatCount >= 3 ? 0.1 : 0);
 
             const total =
-              0.46 * indMean +
-              0.16 * pairScore +
-              0.16 * posScore +
-              0.12 * sumScore +
-              0.1 * parityScore;
+              0.34 * indMean +
+              0.12 * coOccurScore +
+              0.12 * deltaScore +
+              0.11 * posScore +
+              0.09 * sumScore +
+              0.07 * parityScore +
+              0.06 * highLowScore +
+              0.05 * decadeScore +
+              0.04 * lastDigitScore -
+              structurePenalty;
 
             if (total > bestScore) {
               bestScore = total;
@@ -642,16 +947,23 @@ function computeDeterministicPeriodSelection(
     }
   }
 
-  // Deterministic top-scoring bonus ball (frequency + recent momentum + overdue gap ratio)
+  // Deterministic top-scoring bonus ball (frequency + EWMA + recent momentum + overdue + bonus Markov)
   const bAllNorm = minMaxNormalize(bonusAll.map((s) => s.count));
   const bRecentNorm = minMaxNormalize(bonusRecent.map((s) => s.count));
+  const bEwmaNorm = minMaxNormalize(bonusAll.map((s) => pattern.bonusEwma[s.number] ?? 0));
   const bOverdueNorm = minMaxNormalize(bonusAll.map((s) => Math.min(s.overdueRatio, 3.0)));
+  const bMarkovNorm = minMaxNormalize(bonusAll.map((s) => pattern.bonusMarkovScores[s.number] ?? 1));
 
   let bestBonus = 1;
   let bestBonusScore = -Infinity;
   const bonusComposite = new Map<number, number>();
   bonusAll.forEach((stat, idx) => {
-    const score = 0.4 * bAllNorm[idx] + 0.3 * bRecentNorm[idx] + 0.3 * bOverdueNorm[idx];
+    const score =
+      0.26 * bAllNorm[idx] +
+      0.18 * bRecentNorm[idx] +
+      0.18 * bEwmaNorm[idx] +
+      0.2 * bOverdueNorm[idx] +
+      0.18 * bMarkovNorm[idx];
     bonusComposite.set(stat.number, score);
     if (score > bestBonusScore) {
       bestBonusScore = score;
@@ -681,12 +993,12 @@ function computeDeterministicPeriodSelection(
     drawsAnalyzed: allDraws.length,
     empiricalAlignmentScore: alignmentIndex,
     signalsUsed: [
-      'Full-History Frequency',
-      'Last-200 Momentum',
-      'Overdue Gap Ratio',
-      'Markov Transitions',
-      'Pair Co-Occurrence',
-      'Positional Medians & Sum Parity',
+      'Full-History Frequency & EWMA Recency Decay',
+      'Overdue Gap Ratio & 1st-Order Markov (White + Bonus)',
+      'Pair & Triplet Co-Occurrence Synergy',
+      'Delta-Spacing Density & Decade Spread',
+      'Positional Medians, High/Low & Odd/Even Parity',
+      'Last-Digit Diversity & Repeat Calibration',
     ],
     ballInsights: [
       ...bestCombo.map((num) => {
@@ -758,8 +1070,32 @@ export async function getOrCreateLockedPeriodSelection(
     alreadyLocked: false,
     selection,
     lockStatusMessage: nextDrawDate
-      ? `Generated and locked for the ${nextDrawDate} drawing period. No other numbers will be generated until the next draw period.`
+      ? `Generated and locked for the ${nextDrawDate} drawing period (${GAME_CONFIGS[gameId].drawsPerWeek}x/week cadence). No other numbers will be generated until the next official draw.`
       : 'Generated and locked for the current drawing period until the next official draw.',
     randomnessNote: RANDOMNESS_NOTE,
   };
+}
+
+/**
+ * Ensures the current active draw period for each game (2x/wk Mega Millions, 3x/wk Powerball)
+ * has its single optimal selection locked using all previous official draws.
+ * Called automatically after each draw-night sync so no draw period is missed.
+ */
+export async function autoLockCurrentPeriods(db: LotteryDatabase): Promise<void> {
+  let mutated = false;
+  for (const gameId of ['megamillions', 'powerball'] as const) {
+    const entry = db.games[gameId];
+    if (entry.draws.length === 0) continue;
+    const periodKey = getCurrentPeriodKey(db, gameId);
+    if (!entry.lockedPeriodPicks) {
+      entry.lockedPeriodPicks = {};
+    }
+    if (!entry.lockedPeriodPicks[periodKey]) {
+      entry.lockedPeriodPicks[periodKey] = computeDeterministicPeriodSelection(db, gameId);
+      mutated = true;
+    }
+  }
+  if (mutated) {
+    await persistDatabase(db);
+  }
 }

@@ -107,6 +107,15 @@ export async function synthesizePeriodSetWithAi(
     })),
     empiricalModalSumRange: modalSumBucket?.rangeLabel ?? '140 – 179',
     empiricalModalParity: modalParity?.label ?? '3 Odd / 2 Even',
+    patternRecognition: {
+      topDeltaSpacings: analytics.patternProfile.topDeltaSpacings.slice(0, 6),
+      modalHighLowSplit: analytics.patternProfile.modalHighLowSplit,
+      modalDecadeSpread: analytics.patternProfile.modalDecadeSpread,
+      consecutivePairRatePct: analytics.patternProfile.consecutivePairRate,
+      repeatFromPrevDrawRatePct: analytics.patternProfile.repeatFromPrevDrawRate,
+      avgUniqueLastDigits: analytics.patternProfile.avgUniqueLastDigits,
+      bonusMarkovTop: analytics.patternProfile.bonusMarkovTop,
+    },
   };
 
   const systemInstruction = [

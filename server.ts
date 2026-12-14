@@ -8,6 +8,7 @@ import { createServer as createViteServer } from 'vite';
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 import { synthesizePeriodSetWithAi } from './server/aiSynthesizer.ts';
 import {
+  autoLockCurrentPeriods,
   buildGameSummary,
   computeGameAnalytics,
   getOrCreateLockedPeriodSelection,
@@ -49,17 +50,19 @@ async function startServer() {
     console.error('Initial lottery sync warning:', err instanceof Error ? err.message : String(err));
   });
 
-  // Schedule weekly background cron job to ingest latest winning numbers
+  // Schedule per-draw-period background cron job (after every Tue/Fri MM & Mon/Wed/Sat PB draw)
   cron.schedule(
     WEEKLY_CRON_EXPRESSION,
     async () => {
       try {
         const result = await syncLotteryData({ isWeeklyCron: true });
+        const db = await loadDatabase();
+        await autoLockCurrentPeriods(db);
         console.log(
-          `[Weekly Lottery Sync] Completed at ${result.syncedAt} (+${result.addedDraws.megamillions} MM, +${result.addedDraws.powerball} PB)`
+          `[Per-Draw Lottery Sync] Completed at ${result.syncedAt} (+${result.addedDraws.megamillions} MM, +${result.addedDraws.powerball} PB)`
         );
       } catch (err) {
-        console.error('[Weekly Lottery Sync] Failed:', err instanceof Error ? err.message : String(err));
+        console.error('[Per-Draw Lottery Sync] Failed:', err instanceof Error ? err.message : String(err));
       }
     },
     { timezone: 'UTC' }
@@ -208,6 +211,7 @@ async function startServer() {
     try {
       const syncResult = await syncLotteryData();
       const db = await loadDatabase();
+      await autoLockCurrentPeriods(db);
       res.json({
         ...syncResult,
         megamillions: buildGameSummary(db, 'megamillions', 'all'),

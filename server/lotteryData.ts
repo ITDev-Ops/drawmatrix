@@ -28,7 +28,8 @@ export const GAME_CONFIGS: Record<GameId, GameConfig> = {
     whiteBallMax: 70,
     bonusBallMax: 24, // Current official Mega Millions matrix (effective April 2025)
     whiteBallCount: 5,
-    drawDays: 'Tuesday & Friday · 11:00 PM ET',
+    drawsPerWeek: 2,
+    drawDays: 'Tuesday & Friday · 11:00 PM ET (2 draws/wk)',
     jackpotOdds: '1 in 290,472,336',
     overallOdds: '1 in 23',
     sourceLabel: 'NY State Gaming Commission (SODA 5xaw-6ayf)',
@@ -40,7 +41,8 @@ export const GAME_CONFIGS: Record<GameId, GameConfig> = {
     whiteBallMax: 69,
     bonusBallMax: 26,
     whiteBallCount: 5,
-    drawDays: 'Monday, Wednesday & Saturday · 10:59 PM ET',
+    drawsPerWeek: 3,
+    drawDays: 'Monday, Wednesday & Saturday · 10:59 PM ET (3 draws/wk)',
     jackpotOdds: '1 in 292,201,338',
     overallOdds: '1 in 24.9',
     sourceLabel: 'NY State Gaming Commission (SODA d6yy-54nr)',
@@ -50,8 +52,10 @@ export const GAME_CONFIGS: Record<GameId, GameConfig> = {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE_PATH = path.resolve(DATA_DIR, 'lottery-db.json');
 
-export const WEEKLY_CRON_EXPRESSION = '0 8 * * 0'; // Sundays at 08:00 UTC
-export const WEEKLY_CRON_DESCRIPTION = 'Weekly · Sundays at 08:00 UTC';
+// Runs at 05:00 UTC after every official draw night:
+// Powerball (Mon/Wed/Sat ET -> Tue/Thu/Sun UTC) & Mega Millions (Tue/Fri ET -> Wed/Sat UTC)
+export const WEEKLY_CRON_EXPRESSION = '0 5 * * 0,2,3,4,6';
+export const WEEKLY_CRON_DESCRIPTION = 'Per-Draw Sync · 2x/wk MM (Tue/Fri) & 3x/wk PB (Mon/Wed/Sat)';
 
 let cachedDb: LotteryDatabase | null = null;
 let syncInFlight: Promise<SyncResult> | null = null;
@@ -421,7 +425,7 @@ export async function ensureInitialDataLoaded(): Promise<LotteryDatabase> {
   const lastSyncMs = db.games.megamillions.lastSyncedAt
     ? Date.parse(db.games.megamillions.lastSyncedAt)
     : 0;
-  const staleThresholdMs = 24 * 60 * 60 * 1000;
+  const staleThresholdMs = 6 * 60 * 60 * 1000; // Refresh every 6 hours to catch each draw period promptly
 
   if (!hasDraws) {
     await syncLotteryData();

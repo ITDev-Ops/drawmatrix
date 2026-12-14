@@ -153,8 +153,9 @@ export const GameSection: React.FC<GameSectionProps> = ({
     return null;
   }
 
-  const { summary, nextDrawDate } = analytics;
+  const { summary, nextDrawDate, patternProfile, periodPickHistory } = analytics;
   const isPeriodLocked = Boolean(lockedSelection);
+  const drawsPerWeek = summary.config.drawsPerWeek ?? (isMega ? 2 : 3);
 
   return (
     <section
@@ -303,13 +304,14 @@ export const GameSection: React.FC<GameSectionProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 max-w-2xl">
             <h3 className="text-base font-semibold text-slate-100">
-              Current Draw Period Selection
+              Current Draw Period Selection ({drawsPerWeek}x/week cadence)
             </h3>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Computes one single deterministic combination across all historical statistical
-              signals (frequency, recent momentum, overdue gap ratio, Markov transitions, pair
-              co-occurrence, positional medians, and sum parity) and locks it until the next
-              official drawing result arrives.
+              Pattern-recognition optimizer combining full-history frequency, EWMA recency decay,
+              overdue gap ratio, white &amp; bonus Markov transitions, pair &amp; triplet synergy,
+              delta-spacing density, decade spread, high/low balance, and last-digit diversity across
+              all previous draws. Strictly locks 1 optimal draw per official drawing period (
+              {isMega ? '2 Mega Millions periods/week: Tue & Fri' : '3 Powerball periods/week: Mon, Wed & Sat'}).
             </p>
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums text-left sm:text-right shrink-0 space-y-0.5">
@@ -430,6 +432,116 @@ export const GameSection: React.FC<GameSectionProps> = ({
               {randomnessNote ??
                 `Locked for the current draw period based on historical statistical alignment across ${lockedSelection.drawsAnalyzed.toLocaleString()} draws. Every valid ticket still carries identical uniform odds (${summary.config.jackpotOdds}) because lottery drawings are independent random events.`}
             </p>
+          </div>
+        )}
+
+        {/* Pattern Recognition Profile Strip */}
+        {patternProfile && (
+          <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
+            <p className="text-xs font-medium text-slate-300">
+              Active Pattern Recognition Profile (all {summary.totalDrawsAnalyzed.toLocaleString()} analyzed draws)
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Top Delta Gaps</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.topDeltaSpacings
+                    .slice(0, 4)
+                    .map((d) => `+${d.delta}`)
+                    .join(', ')}
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Modal High / Low</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.modalHighLowSplit}
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Decade Spread</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.modalDecadeSpread} decades
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Consecutive Rate</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.consecutivePairRate}%
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Prev-Draw Repeat</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.repeatFromPrevDrawRate}%
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Avg Last Digits</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {patternProfile.avgUniqueLastDigits} / 5 unique
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Per-Draw Period Lock History (2x/wk MM, 3x/wk PB) */}
+        {periodPickHistory && periodPickHistory.length > 0 && (
+          <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-medium text-slate-300">
+                Sequential Per-Period Outcomes ({drawsPerWeek} locked draws/week)
+              </p>
+              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                Each period incorporates all prior official draws
+              </p>
+            </div>
+            <div className="border border-slate-800/80 rounded-lg overflow-x-auto">
+              <table className="w-full text-left text-xs min-w-[540px]">
+                <thead className="bg-[#111827] text-slate-400 border-b border-slate-800/80">
+                  <tr>
+                    <th className="py-2 px-3 font-medium">Target Draw</th>
+                    <th className="py-2 px-3 font-medium">Locked Optimal Set</th>
+                    <th className="py-2 px-3 font-medium text-right">Prior Draws</th>
+                    <th className="py-2 px-3 font-medium text-right">Alignment</th>
+                    <th className="py-2 px-3 font-medium text-right">Outcome</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {periodPickHistory.slice(0, 6).map((item) => (
+                    <tr key={item.periodKey} className="hover:bg-slate-800/25">
+                      <td className="py-2 px-3 font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                        {formatDateWithWeekday(item.targetDrawDate)}
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="flex items-center gap-1">
+                          {item.whiteBalls.map((n) => (
+                            <LotteryBall key={n} number={n} size="xs" />
+                          ))}
+                          <span className="text-slate-600 font-mono px-0.5">+</span>
+                          <LotteryBall number={item.bonusBall} variant={bonusVariant} size="xs" />
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
+                        {item.drawsAnalyzed.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                        {item.empiricalAlignmentScore}/100
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                        {item.actualDraw ? (
+                          <span className="text-emerald-400">
+                            {item.matchedWhiteCount}/5{item.matchedBonus ? ' + Bonus' : ''}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Pending draw</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>
