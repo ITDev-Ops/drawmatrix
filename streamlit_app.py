@@ -583,11 +583,7 @@ def sync_official_feeds(db: dict[str, Any]) -> tuple[int, int]:
     except Exception:
         pass
 
-    # Automatically lock the single optimal selection for each game's current draw period
-    for gid in ("megamillions", "powerball"):
-        if db["games"][gid]["draws"]:
-            get_or_create_deterministic_pick(db, gid, {})
-
+    # Do NOT auto-lock the next draw on sync so the Generate button resets cleanly for each new draw.
     save_db_best_effort(db)
     return added_mm, added_pb
 
@@ -595,19 +591,72 @@ def sync_official_feeds(db: dict[str, Any]) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 # Analytics Engine
 # ---------------------------------------------------------------------------
-def compute_next_draw_date(game_id: str, last_draw_date: str | None) -> str | None:
-    if not last_draw_date:
-        return None
-    try:
-        cursor = date.fromisoformat(last_draw_date)
-    except ValueError:
-        return None
+def compute_next_draw_date(
+    game_id: str, last_draw_date: str | None, anchor_to_today: bool = True
+) -> str | None:
     weekdays = GAME_CONFIGS[game_id]["weekdays"]
+    today_date = date.today()
+    start_date: date | None = None
+
+    if last_draw_date:
+        try:
+            next_after_last = date.fromisoformat(last_draw_date) + timedelta(days=1)
+            start_date = max(next_after_last, today_date) if anchor_to_today else next_after_last
+        except ValueError:
+            start_date = today_date if anchor_to_today else None
+    elif anchor_to_today:
+        start_date = today_date
+
+    if start_date is None:
+        return None
+    cursor = start_date
     for _ in range(7):
-        cursor += timedelta(days=1)
         if cursor.weekday() in weekdays:
             return cursor.isoformat()
+        cursor += timedelta(days=1)
     return None
+
+
+def find_locked_pick_for_draw(entry: dict[str, Any], target_draw_key: str) -> dict[str, Any] | None:
+    picks = entry.get("lockedPeriodPicks", {})
+    if target_draw_key in picks:
+        return picks[target_draw_key]
+    for pk in picks.values():
+        if pk.get("nextDrawDate") == target_draw_key:
+            return pk
+    return None
+
+
+def evaluate_draw_accuracy(
+    game_id: str, predicted_white: list[int], predicted_bonus: int, actual_draw: dict[str, Any]
+) -> dict[str, Any]:
+    cfg = GAME_CONFIGS[game_id]
+    actual_set = set(actual_draw["whiteBalls"])
+    matched_whites = sorted(n for n in predicted_white if n in actual_set)
+    matched_white_count = len(matched_whites)
+    matched_bonus = predicted_bonus == actual_draw["bonusBall"]
+    near_miss = sum(
+        1 for b in predicted_white if b not in actual_set and ((b - 1) in actual_set or (b + 1) in actual_set)
+    )
+    pred_sum = sum(predicted_white)
+    act_sum = sum(actual_draw["whiteBalls"])
+    pred_odd = sum(1 for n in predicted_white if n % 2 == 1)
+    act_odd = sum(1 for n in actual_draw["whiteBalls"] if n % 2 == 1)
+    low_mid = cfg["whiteBallMax"] // 2
+    high_low_match = sum(1 for n in predicted_white if n <= low_mid) == sum(
+        1 for n in actual_draw["whiteBalls"] if n <= low_mid
+    )
+    ball_acc_pct = round(((matched_white_count + (1 if matched_bonus else 0)) / 6.0) * 100.0, 1)
+    return {
+        "matchedWhiteBalls": matched_whites,
+        "matchedWhiteCount": matched_white_count,
+        "matchedBonus": matched_bonus,
+        "nearMissWhiteCount": near_miss,
+        "sumError": abs(pred_sum - act_sum),
+        "parityMatch": pred_odd == act_odd,
+        "highLowMatch": high_low_match,
+        "ballAccuracyPct": ball_acc_pct,
+    }
 
 
 def compute_ball_stats(draws: list[dict[str, Any]], max_ball: int, balls_per_draw: int, is_bonus: bool) -> list[dict[str, Any]]:
@@ -748,7 +797,7 @@ def compute_analytics(db: dict[str, Any], game_id: str, window: str) -> dict[str
         "topMarkov": top_markov,
         "sums": sums,
         "parityCounts": parity_counts,
-        "periodKey": last_draw["drawDate"] if last_draw else "initial",
+        "periodKey": next_draw or (last_draw["drawDate"] if last_draw else "initial"),
     }
 
 
@@ -849,20 +898,49 @@ def compute_pattern_recognition(draws: list[dict[str, Any]], max_white: int, max
     }
 
 
-def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytics: dict[str, Any]) -> dict[str, Any]:
-    """Computes ONE locked optimal set for the current draw period using ALL previous official draws."""
+def compute_deterministic_pick_from_draws(
+    game_id: str, all_draws: list[dict[str, Any]], target_draw_date: str | None
+) -> dict[str, Any]:
+    """Computes ONE deterministic optimal set from strictly the provided prior draws."""
     cfg = GAME_CONFIGS[game_id]
-    entry = db["games"][game_id]
-    picks = entry.setdefault("lockedPeriodPicks", {})
-    all_draws = entry["draws"]
-    period_key = all_draws[0]["drawDate"] if all_draws else "initial"
-    if period_key in picks:
-        return picks[period_key]
-
-    full_analytics = compute_analytics(db, game_id, "all")
+    w_all = compute_ball_stats(all_draws, cfg["whiteBallMax"], 5, is_bonus=False)
+    b_all = compute_ball_stats(all_draws, cfg["bonusBallMax"], 1, is_bonus=True)
     recent_stats = compute_ball_stats(all_draws[:200], cfg["whiteBallMax"], 5, is_bonus=False)
     recent_bonus = compute_ball_stats(all_draws[:200], cfg["bonusBallMax"], 1, is_bonus=True)
     pattern = compute_pattern_recognition(all_draws, cfg["whiteBallMax"], cfg["bonusBallMax"])
+
+    # Positional medians & Markov transitions from strictly all_draws
+    pos_buckets: list[list[int]] = [[] for _ in range(5)]
+    markov_trans: dict[int, Counter[int]] = defaultdict(Counter)
+    markov_src: Counter[int] = Counter()
+    for idx, d in enumerate(all_draws):
+        wb = sorted(n for n in d["whiteBalls"] if 1 <= n <= cfg["whiteBallMax"])
+        if len(wb) == 5:
+            for p in range(5):
+                pos_buckets[p].append(wb[p])
+        if idx < len(all_draws) - 1:
+            prev_wb = [n for n in all_draws[idx + 1]["whiteBalls"] if 1 <= n <= cfg["whiteBallMax"]]
+            for prev_n in prev_wb:
+                markov_src[prev_n] += 1
+                for nxt_n in wb:
+                    markov_trans[prev_n][nxt_n] += 1
+
+    pos_medians = [
+        float(pd.Series(b).median()) if b else float((p + 1) * cfg["whiteBallMax"] / 6)
+        for p, b in enumerate(pos_buckets)
+    ]
+    mk_raw = [0.0] * (cfg["whiteBallMax"] + 1)
+    if len(all_draws) >= 2:
+        for prev_n in all_draws[0]["whiteBalls"]:
+            tot = markov_src.get(prev_n, 0)
+            if tot > 0:
+                for cand, cnt in markov_trans[prev_n].items():
+                    mk_raw[cand] += cnt / tot
+    mk_sum = sum(mk_raw)
+    mk_map = {
+        n: (mk_raw[n] / mk_sum) * cfg["whiteBallMax"] if mk_sum > 0 else 1.0
+        for n in range(1, cfg["whiteBallMax"] + 1)
+    }
 
     # Co-occurrence maps across all previous draws
     pair_counts: Counter[tuple[int, int]] = Counter()
@@ -877,8 +955,8 @@ def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytic
         for t in itertools.combinations(wb, 3):
             triplet_counts[t] += 1
 
-    markov_map = {m["number"]: m["Transition Score"] for m in full_analytics["topMarkov"]}
-    white_all = full_analytics["whiteStats"]
+    markov_map = mk_map
+    white_all = w_all
     all_freq_n = _minmax_norm([float(s["count"]) for s in white_all])
     rec_freq_n = _minmax_norm([float(s["count"]) for s in recent_stats])
     ewma_n = _minmax_norm([pattern["whiteEwma"][s["number"]] for s in white_all])
@@ -914,7 +992,6 @@ def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytic
         cand_set.add(num)
     candidates = sorted(cand_set)
 
-    pos_medians = [p["median_val"] for p in full_analytics["posStats"]] or [12, 24, 35, 47, 59]
     exp_sum = (cfg["whiteBallMax"] + 1) * 2.5
     low_mid = cfg["whiteBallMax"] // 2
     max_pair = max(pair_counts.values(), default=1) or 1
@@ -970,7 +1047,6 @@ def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytic
             best_combo = list(combo)
 
     # Bonus ball optimization (frequency + recent + EWMA + overdue + bonus Markov)
-    b_all = full_analytics["bonusStats"]
     b_all_n = _minmax_norm([float(s["count"]) for s in b_all])
     b_rec_n = _minmax_norm([float(s["count"]) for s in recent_bonus])
     b_ewma_n = _minmax_norm([pattern["bonusEwma"][s["number"]] for s in b_all])
@@ -987,10 +1063,12 @@ def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytic
 
     odd_c = sum(1 for n in best_combo if n % 2 == 1)
     align_score = round(min(99.9, max(50.0, (0.75 * best_score + 0.25 * best_b_score) * 100.0)), 1)
-    next_draw = compute_next_draw_date(game_id, period_key)
-    pick = {
-        "periodKey": period_key,
-        "nextDrawDate": next_draw,
+    based_on = all_draws[0]["drawDate"] if all_draws else None
+    key_val = target_draw_date or based_on or "initial"
+    return {
+        "periodKey": key_val,
+        "basedOnDrawDate": based_on,
+        "nextDrawDate": target_draw_date,
         "whiteBalls": best_combo,
         "bonusBall": best_bonus,
         "sum": sum(best_combo),
@@ -1000,9 +1078,48 @@ def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytic
         "empiricalAlignmentScore": align_score,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
     }
-    picks[period_key] = pick
+
+
+def get_or_create_deterministic_pick(db: dict[str, Any], game_id: str, _analytics: dict[str, Any]) -> dict[str, Any]:
+    """Computes ONE locked optimal set specifically for the upcoming draw (resets for the next draw)."""
+    entry = db["games"][game_id]
+    picks = entry.setdefault("lockedPeriodPicks", {})
+    all_draws = entry["draws"]
+    last_date = all_draws[0]["drawDate"] if all_draws else None
+    target_draw = compute_next_draw_date(game_id, last_date)
+    target_key = target_draw or last_date or "initial"
+
+    existing = find_locked_pick_for_draw(entry, target_key)
+    if existing:
+        return existing
+
+    pick = compute_deterministic_pick_from_draws(game_id, all_draws, target_draw)
+    picks[target_key] = pick
     save_db_best_effort(db)
     return pick
+
+
+def compute_next_draw_accuracy_for_draw(db: dict[str, Any], game_id: str, as_of_draw_date: str) -> dict[str, Any] | None:
+    """Given any recorded draw date, generates the next draw using strictly prior draws and scores its accuracy."""
+    entry = db["games"][game_id]
+    draws = entry["draws"]
+    idx = next((i for i, d in enumerate(draws) if d["drawDate"] == as_of_draw_date), -1)
+    if idx == -1:
+        return None
+    prior_draws = draws[idx:]
+    actual_next = draws[idx - 1] if idx > 0 else None
+    target_date = actual_next["drawDate"] if actual_next else compute_next_draw_date(game_id, as_of_draw_date)
+    locked = find_locked_pick_for_draw(entry, target_date) if target_date else None
+    gen = locked if locked else compute_deterministic_pick_from_draws(game_id, prior_draws, target_date)
+    acc = evaluate_draw_accuracy(game_id, gen["whiteBalls"], gen["bonusBall"], actual_next) if actual_next else None
+    return {
+        "asOfDrawDate": as_of_draw_date,
+        "targetDrawDate": target_date,
+        "drawsUsed": len(prior_draws),
+        "generated": gen,
+        "actualNext": actual_next,
+        "accuracy": acc,
+    }
 
 
 def run_ai_period_synthesis(db: dict[str, Any], game_id: str, window: str, analytics: dict[str, Any]) -> dict[str, Any]:
@@ -1184,20 +1301,21 @@ def render_game_section(db: dict[str, Any], game_id: str) -> None:
 
     st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
 
-    # Generators Row: Deterministic Period Lock + AI Period Synthesis
+    # Generators Row: Per-Draw Selection + AI Next-Draw Synthesis
     pattern_profile = compute_pattern_recognition(analytics["draws"], cfg["whiteBallMax"], cfg["bonusBallMax"])
     gen_col, ai_col = st.columns(2)
     with gen_col:
         with st.container(border=True):
-            st.markdown(f"#### Current Draw Period Selection ({cfg['drawsPerWeek']}x/week cadence)")
+            target_label = analytics["nextDraw"] or "Upcoming Draw"
+            st.markdown(f"#### Next Draw Selection — {target_label}")
             st.caption(
                 f"Pattern-recognition optimizer across all {analytics['totalStored']:,} prior draws "
                 f"(EWMA recency, delta spacing, decade spread, high/low, Markov & pair/triplet synergy). "
-                f"Strictly locks 1 optimal draw per period ({cfg['drawsPerWeek']} draws/wk)."
+                f"Generates 1 dedicated set per individual draw ({cfg['drawsPerWeek']} draws/wk) and resets automatically for the next draw."
             )
-            existing_pick = db["games"][game_id].get("lockedPeriodPicks", {}).get(analytics["periodKey"])
+            existing_pick = find_locked_pick_for_draw(db["games"][game_id], analytics["periodKey"])
             if st.button(
-                f"Generate {cfg['name']}" if not existing_pick else f"{cfg['name']} Locked for Period",
+                f"Generate {cfg['name']}" if not existing_pick else f"Generated for {target_label}",
                 key=f"gen_{game_id}",
                 disabled=bool(existing_pick),
                 type="primary",
@@ -1212,49 +1330,79 @@ def render_game_section(db: dict[str, Any], game_id: str) -> None:
                 st.caption(
                     f"Sum {existing_pick['sum']} · {existing_pick['oddCount']}O / {existing_pick['evenCount']}E · "
                     f"Alignment {existing_pick.get('empiricalAlignmentScore', '—')}/100 · "
-                    f"Target draw {existing_pick.get('nextDrawDate') or analytics['nextDraw'] or 'next'} "
-                    f"(from {existing_pick.get('drawsAnalyzed', analytics['totalStored']):,} prior draws)"
+                    f"Locked for {existing_pick.get('nextDrawDate') or target_label} draw · resets automatically for the next draw"
                 )
+
+                with st.expander("Assess Accuracy vs Actual Numbers"):
+                    c_w, c_b = st.columns([3, 1])
+                    raw_w = c_w.text_input("5 Actual White Balls", key=f"chk_w_{game_id}", placeholder="e.g. 04 19 28 45 62")
+                    raw_b = c_b.text_input(cfg["bonusName"], key=f"chk_b_{game_id}", placeholder="e.g. 12")
+                    if st.button("Evaluate Accuracy", key=f"eval_{game_id}"):
+                        try:
+                            w_nums = sorted({int(x) for x in re.split(r"[\s,]+", raw_w.strip()) if x})
+                            b_num = int(raw_b.strip())
+                            if len(w_nums) != 5 or not (1 <= b_num <= cfg["bonusBallMax"]):
+                                st.warning(f"Enter 5 unique white balls (1–{cfg['whiteBallMax']}) and 1 {cfg['bonusName']} (1–{cfg['bonusBallMax']}).")
+                            else:
+                                ev_res = evaluate_draw_accuracy(
+                                    game_id,
+                                    existing_pick["whiteBalls"],
+                                    existing_pick["bonusBall"],
+                                    {"drawDate": target_label, "whiteBalls": w_nums, "bonusBall": b_num},
+                                )
+                                st.success(
+                                    f"Matches: {ev_res['matchedWhiteCount']}/5"
+                                    + (" + Bonus" if ev_res["matchedBonus"] else "")
+                                    + f" ({ev_res['ballAccuracyPct']}%) · Near-Miss (±1): {ev_res['nearMissWhiteCount']} · "
+                                    + f"Sum Δ: ±{ev_res['sumError']} · Parity: {'Match' if ev_res['parityMatch'] else 'Off'}"
+                                )
+                        except ValueError:
+                            st.warning("Please enter valid integers.")
 
             p1, p2, p3 = st.columns(3)
             p1.metric("Top Delta Gaps", ", ".join(f"+{d['delta']}" for d in pattern_profile["topDeltas"][:3]))
             p2.metric("Modal High/Low", pattern_profile["modalHighLow"])
             p3.metric("Decade Spread", f"{pattern_profile['modalDecades']} decades")
 
-            # Sequential per-period history table
+            # Per-draw accuracy history table (walk-forward last 5 draws + saved draws)
             all_picks = sorted(
                 db["games"][game_id].get("lockedPeriodPicks", {}).values(),
-                key=lambda x: x.get("periodKey", ""),
+                key=lambda x: x.get("nextDrawDate") or x.get("periodKey", ""),
                 reverse=True,
             )
             if all_picks:
                 draws_by_date = {d["drawDate"]: d for d in db["games"][game_id]["draws"]}
                 hist_rows = []
                 for pk in all_picks[:6]:
-                    tgt = pk.get("nextDrawDate") or compute_next_draw_date(game_id, pk.get("periodKey"))
-                    act = draws_by_date.get(tgt) if tgt else None
-                    outcome = (
-                        f"{len(set(pk['whiteBalls']).intersection(act['whiteBalls']))}/5"
-                        + (" + Bonus" if pk["bonusBall"] == act["bonusBall"] else "")
-                        if act
-                        else "Pending draw"
+                    tgt = pk.get("nextDrawDate") or compute_next_draw_date(
+                        game_id, pk.get("basedOnDrawDate") or pk.get("periodKey"), anchor_to_today=False
                     )
+                    act = draws_by_date.get(tgt) if tgt else None
+                    if act:
+                        acc = evaluate_draw_accuracy(game_id, pk["whiteBalls"], pk["bonusBall"], act)
+                        outcome = (
+                            f"{acc['matchedWhiteCount']}/5"
+                            + (" + Bonus" if acc["matchedBonus"] else "")
+                            + f" ({acc['ballAccuracyPct']}%)"
+                        )
+                    else:
+                        outcome = "Pending draw"
                     hist_rows.append(
                         {
                             "Target Draw": tgt or "—",
-                            "Locked Optimal Set": " ".join(f"{n:02d}" for n in pk["whiteBalls"]) + f" + {pk['bonusBall']:02d}",
+                            "Generated Set": " ".join(f"{n:02d}" for n in pk["whiteBalls"]) + f" + {pk['bonusBall']:02d}",
                             "Prior Draws": pk.get("drawsAnalyzed", 0),
-                            "Outcome": outcome,
+                            "Accuracy": outcome,
                         }
                     )
-                st.caption(f"Sequential Per-Period Outcomes ({cfg['drawsPerWeek']} locked draws/week)")
+                st.caption(f"Per-Draw Generated Outcomes ({cfg['drawsPerWeek']} draws/week)")
                 st.dataframe(pd.DataFrame(hist_rows), hide_index=True, use_container_width=True)
 
     with ai_col:
         with st.container(border=True):
-            st.markdown("#### AI Period Statistical Synthesis")
+            st.markdown("#### AI Next-Draw Statistical Synthesis")
             st.caption(
-                f"Dynamically selects the best available Gemini model (with automatic OpenAI failover) to lock one {PERIOD_LABELS[window]} set."
+                f"Dynamically selects the best available Gemini model (with automatic OpenAI failover) to synthesize one {PERIOD_LABELS[window]} set for the {analytics['nextDraw'] or 'upcoming'} draw. Resets automatically for the next draw."
             )
             storage_key = f"{analytics['periodKey']}:{window}"
             existing_ai = db["games"][game_id].get("aiPeriodPicks", {}).get(storage_key)
@@ -1423,6 +1571,49 @@ def render_archive(db: dict[str, Any]) -> None:
         )
     st.caption(f"Showing {len(rows):,} of {len(draws):,} matching official records")
     st.dataframe(df, hide_index=True, use_container_width=True, height=380)
+
+    # Per-draw Next-Generated-Draw Accuracy Inspector
+    if draws:
+        with st.container(border=True):
+            st.markdown("#### Inspect Next-Generated-Draw Accuracy for Any Draw")
+            st.caption(
+                "Select any recorded draw to see what the engine generated for the immediately following draw (using only draws up to that date) and compare its accuracy against the actual next draw."
+            )
+            selected_date = st.selectbox(
+                "Select Draw Date",
+                options=[d["drawDate"] for d in draws[:100]],
+                key=f"archive_acc_date_{game_id}",
+            )
+            if selected_date:
+                rep = compute_next_draw_accuracy_for_draw(db, game_id, selected_date)
+                if rep:
+                    ball_cls = GAME_CONFIGS[game_id]["ballClass"]
+                    ac1, ac2 = st.columns(2)
+                    with ac1:
+                        st.caption(
+                            f"Next Generated Draw for {rep['targetDrawDate'] or 'next'} (from {rep['drawsUsed']:,} draws through {rep['asOfDrawDate']})"
+                        )
+                        st.markdown(
+                            render_balls_html(rep["generated"]["whiteBalls"], rep["generated"]["bonusBall"], ball_cls, "md"),
+                            unsafe_allow_html=True,
+                        )
+                    with ac2:
+                        if rep["actualNext"]:
+                            st.caption(f"Actual Official Next Draw ({rep['actualNext']['drawDate']})")
+                            st.markdown(
+                                render_balls_html(rep["actualNext"]["whiteBalls"], rep["actualNext"]["bonusBall"], ball_cls, "md"),
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.caption(f"Actual Official Next Draw ({rep['targetDrawDate'] or 'Upcoming'})")
+                            st.info("Pending official draw result.")
+                    if rep["accuracy"]:
+                        acc = rep["accuracy"]
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("White Matches", f"{acc['matchedWhiteCount']} / 5")
+                        m2.metric(GAME_CONFIGS[game_id]["bonusName"], "Hit" if acc["matchedBonus"] else "Miss")
+                        m3.metric("Ball Accuracy", f"{acc['ballAccuracyPct']}%")
+                        m4.metric("Near-Miss (±1) / Sum Δ", f"{acc['nearMissWhiteCount']} · ±{acc['sumError']}")
 
 
 # ---------------------------------------------------------------------------

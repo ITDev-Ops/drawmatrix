@@ -297,29 +297,59 @@ export async function persistDatabase(db: LotteryDatabase): Promise<void> {
 }
 
 /**
- * Computes the target upcoming draw date for the current draw period:
+ * Computes the upcoming target draw date for a game:
  * - Mega Millions: Tuesday (2) & Friday (5)
  * - Powerball: Monday (1), Wednesday (3), & Saturday (6)
+ *
+ * When `anchorToToday` is true (default), ensures the target draw date is never in the past
+ * relative to the current date (US Eastern) while remaining strictly after `lastDrawDate`.
  */
 export function computeNextDrawDate(
   gameId: GameId,
   lastDrawDate: string | null,
-  officialNextDate?: string | null
+  officialNextDate?: string | null,
+  options?: { anchorToToday?: boolean }
 ): string | null {
-  if (officialNextDate && lastDrawDate && officialNextDate > lastDrawDate) {
+  const anchorToToday = options?.anchorToToday ?? true;
+  const nowEtDate = new Date().toLocaleDateString('en-CA', {
+    timeZone: 'America/New_York',
+  }); // YYYY-MM-DD in ET
+
+  if (
+    officialNextDate &&
+    (!lastDrawDate || officialNextDate > lastDrawDate) &&
+    (!anchorToToday || officialNextDate >= nowEtDate)
+  ) {
     return officialNextDate;
   }
-  if (!lastDrawDate) return null;
-  const [year, month, day] = lastDrawDate.split('-').map(Number);
-  if (!year || !month || !day) return null;
 
   const drawWeekdays = gameId === 'megamillions' ? new Set([2, 5]) : new Set([1, 3, 6]);
+
+  // Determine the earliest candidate date:
+  // Always strictly after lastDrawDate (lastDrawDate + 1 day).
+  // If anchorToToday is enabled and today (ET) is later, start from today (ET) so today's
+  // draw is targeted if it hasn't been recorded yet.
+  let startIso: string | null = null;
+  if (lastDrawDate) {
+    const [y, m, d] = lastDrawDate.split('-').map(Number);
+    if (y && m && d) {
+      const nextAfterLast = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+      startIso = anchorToToday && nowEtDate > nextAfterLast ? nowEtDate : nextAfterLast;
+    }
+  } else if (anchorToToday) {
+    startIso = nowEtDate;
+  }
+
+  if (!startIso) return null;
+  const [year, month, day] = startIso.split('-').map(Number);
+  if (!year || !month || !day) return null;
+
   const cursor = new Date(Date.UTC(year, month - 1, day));
-  for (let step = 1; step <= 7; step++) {
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  for (let step = 0; step < 7; step++) {
     if (drawWeekdays.has(cursor.getUTCDay())) {
       return cursor.toISOString().slice(0, 10);
     }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return null;
 }

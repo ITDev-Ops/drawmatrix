@@ -5,6 +5,7 @@ interface LotteryBallProps {
   variant?: 'white' | 'mega' | 'power';
   size?: 'xs' | 'sm' | 'md' | 'lg';
   sublabel?: string;
+  matched?: boolean;
 }
 
 const SIZE_CLASSES: Record<NonNullable<LotteryBallProps['size']>, string> = {
@@ -25,19 +26,22 @@ export const LotteryBall: React.FC<LotteryBallProps> = ({
   variant = 'white',
   size = 'md',
   sublabel,
+  matched = false,
 }) => {
   const formatted = number < 10 ? `0${number}` : String(number);
 
   return (
     <div className="inline-flex flex-col items-center gap-1 shrink-0">
       <div
-        className={`rounded-full flex items-center justify-center font-mono font-bold tabular-nums select-none transition-transform duration-150 ${SIZE_CLASSES[size]} ${VARIANT_CLASSES[variant]}`}
+        className={`rounded-full flex items-center justify-center font-mono font-bold tabular-nums select-none transition-transform duration-150 ${SIZE_CLASSES[size]} ${VARIANT_CLASSES[variant]} ${
+          matched ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-[#0D131F]' : ''
+        }`}
         aria-label={
           variant === 'mega'
-            ? `Mega Ball ${number}`
+            ? `Mega Ball ${number}${matched ? ' (matched)' : ''}`
             : variant === 'power'
-              ? `Powerball ${number}`
-              : `White ball ${number}`
+              ? `Powerball ${number}${matched ? ' (matched)' : ''}`
+              : `White ball ${number}${matched ? ' (matched)' : ''}`
         }
       >
         {formatted}

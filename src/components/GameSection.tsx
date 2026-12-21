@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Lock, Sparkles } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Copy, Lock, RefreshCw, Sparkles, Target } from 'lucide-react';
 import type {
+  DrawAccuracyMetrics,
   GameAnalytics,
   GameId,
   GenerateResponse,
   LockedPeriodSelection,
   LookbackWindow,
+  WalkForwardAccuracySummary,
 } from '../types/lottery';
 import { AiPeriodSynthesis } from './AiPeriodSynthesis';
 import { GameAnalyticsPanel } from './GameAnalyticsPanel';
@@ -17,6 +19,8 @@ interface GameSectionProps {
   loading: boolean;
   windowValue: LookbackWindow;
   onWindowChange: (window: LookbackWindow) => void;
+  onRefreshAnalytics?: () => void;
+  onSyncLatest?: () => Promise<void> | void;
 }
 
 function formatDateReadable(isoDate: string | null | undefined): string {
@@ -66,6 +70,8 @@ export const GameSection: React.FC<GameSectionProps> = ({
   loading,
   windowValue,
   onWindowChange,
+  onRefreshAnalytics,
+  onSyncLatest,
 }) => {
   const [lockedSelection, setLockedSelection] = useState<LockedPeriodSelection | null>(null);
   const [lockMessage, setLockMessage] = useState<string | null>(null);
@@ -74,26 +80,63 @@ export const GameSection: React.FC<GameSectionProps> = ({
   const [genError, setGenError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
 
+  // Per-draw accuracy state
+  const [accuracySummary, setAccuracySummary] = useState<WalkForwardAccuracySummary | null>(null);
+  const [accuracyLoading, setAccuracyLoading] = useState<boolean>(false);
+  const [historyTab, setHistoryTab] = useState<'walkforward' | 'generated'>('walkforward');
+  const [showAccuracyChecker, setShowAccuracyChecker] = useState<boolean>(false);
+  const [customWhiteInput, setCustomWhiteInput] = useState<string>('');
+  const [customBonusInput, setCustomBonusInput] = useState<string>('');
+  const [customEvalResult, setCustomEvalResult] = useState<DrawAccuracyMetrics | null>(null);
+  const [customEvalError, setCustomEvalError] = useState<string | null>(null);
+  const [checkingCustom, setCheckingCustom] = useState<boolean>(false);
+
   const isMega = gameId === 'megamillions';
   const sectionTitle = isMega ? 'Mega Millions' : 'Powerball';
   const buttonLabel = isMega ? 'Generate Mega Millions' : 'Generate Powerball';
   const bonusVariant = isMega ? 'mega' : 'power';
 
-  // Hydrate persisted draw-period lock whenever analytics loads or draw period advances
+  // Hydrate persisted per-draw lock whenever analytics loads or target draw advances (auto-resets button for next draw)
   useEffect(() => {
     if (!analytics) return;
     if (analytics.lockedPeriodSelection) {
       setLockedSelection(analytics.lockedPeriodSelection);
       setLockMessage(
         analytics.nextDrawDate
-          ? `Locked for the ${formatDateReadable(analytics.nextDrawDate)} draw period until the next official drawing result is synced.`
-          : 'Locked for the current draw period until the next official drawing result is synced.'
+          ? `Locked for the ${formatDateWithWeekday(analytics.nextDrawDate)} draw. The Generate button will automatically reset for the next draw.`
+          : 'Locked for the upcoming draw. The Generate button will reset for the next draw.'
       );
     } else {
       setLockedSelection(null);
       setLockMessage(null);
+      setRandomnessNote(null);
+      setCustomEvalResult(null);
+      setShowAccuracyChecker(false);
     }
   }, [analytics]);
+
+  // Load walk-forward next-draw accuracy benchmark for this game
+  useEffect(() => {
+    if (!analytics) return;
+    let cancelled = false;
+    const loadAccuracy = async () => {
+      setAccuracyLoading(true);
+      try {
+        const res = await fetch(`/api/accuracy/${gameId}?lookback=10`);
+        if (!res.ok) return;
+        const data = (await res.json()) as WalkForwardAccuracySummary;
+        if (!cancelled) setAccuracySummary(data);
+      } catch {
+        // Non-blocking accuracy panel
+      } finally {
+        if (!cancelled) setAccuracyLoading(false);
+      }
+    };
+    loadAccuracy();
+    return () => {
+      cancelled = true;
+    };
+  }, [gameId, analytics?.summary.lastDraw?.drawDate, analytics?.currentPeriodKey]);
 
   const handleGenerate = async () => {
     setGenerating(true);
@@ -110,10 +153,58 @@ export const GameSection: React.FC<GameSectionProps> = ({
       setLockedSelection(data.selection);
       setLockMessage(data.lockStatusMessage);
       setRandomnessNote(data.randomnessNote);
+      onRefreshAnalytics?.();
     } catch {
-      setGenError('Could not compute draw period selection right now. Please try again.');
+      setGenError('Could not compute draw selection right now. Please try again.');
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleEvaluateCustomDraw = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lockedSelection) return;
+    setCustomEvalError(null);
+
+    const whiteMax = analytics?.summary.config.whiteBallMax ?? (isMega ? 70 : 69);
+    const bonusMax = analytics?.summary.config.bonusBallMax ?? (isMega ? 24 : 26);
+
+    const parsedWhites = customWhiteInput
+      .split(/[\s,]+/)
+      .map((s) => Number.parseInt(s.trim(), 10))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= whiteMax);
+    const uniqueWhites = Array.from(new Set(parsedWhites));
+    const parsedBonus = Number.parseInt(customBonusInput.trim(), 10);
+
+    if (uniqueWhites.length !== 5) {
+      setCustomEvalError(`Enter 5 unique white balls between 1 and ${whiteMax} (e.g. 04 19 28 45 62).`);
+      return;
+    }
+    if (!Number.isInteger(parsedBonus) || parsedBonus < 1 || parsedBonus > bonusMax) {
+      setCustomEvalError(`Enter a valid ${analytics?.summary.config.bonusName ?? 'Bonus Ball'} between 1 and ${bonusMax}.`);
+      return;
+    }
+
+    setCheckingCustom(true);
+    try {
+      const res = await fetch(`/api/accuracy/${gameId}/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          predictedWhite: lockedSelection.whiteBalls,
+          predictedBonus: lockedSelection.bonusBall,
+          actualWhite: uniqueWhites,
+          actualBonus: parsedBonus,
+          drawDate: lockedSelection.nextDrawDate ?? undefined,
+        }),
+      });
+      if (!res.ok) throw new Error('Evaluation failed');
+      const metrics = (await res.json()) as DrawAccuracyMetrics;
+      setCustomEvalResult(metrics);
+    } catch {
+      setCustomEvalError('Unable to evaluate accuracy right now.');
+    } finally {
+      setCheckingCustom(false);
     }
   };
 
@@ -299,27 +390,28 @@ export const GameSection: React.FC<GameSectionProps> = ({
         </div>
       </div>
 
-      {/* Period-Locked Single-Set Generator Block */}
+      {/* Per-Draw Single-Set Generator Block */}
       <div className="rounded-lg bg-[#0D131F] border border-slate-800/80 p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 max-w-2xl">
             <h3 className="text-base font-semibold text-slate-100">
-              Current Draw Period Selection ({drawsPerWeek}x/week cadence)
+              Next Draw Selection {nextDrawDate ? `— ${formatDateWithWeekday(nextDrawDate)}` : ''}
             </h3>
             <p className="text-xs text-slate-400 leading-relaxed">
               Pattern-recognition optimizer combining full-history frequency, EWMA recency decay,
               overdue gap ratio, white &amp; bonus Markov transitions, pair &amp; triplet synergy,
               delta-spacing density, decade spread, high/low balance, and last-digit diversity across
-              all previous draws. Strictly locks 1 optimal draw per official drawing period (
-              {isMega ? '2 Mega Millions periods/week: Tue & Fri' : '3 Powerball periods/week: Mon, Wed & Sat'}).
+              all previous draws. Generates 1 dedicated set for each individual draw (
+              {isMega ? 'Tue & Fri' : 'Mon, Wed & Sat'}) and automatically resets the Generate button
+              for the next draw.
             </p>
           </div>
           <div className="text-xs text-slate-400 font-mono tabular-nums text-left sm:text-right shrink-0 space-y-0.5">
             <p className="text-slate-200">
-              {nextDrawDate ? `Target Draw: ${formatDateReadable(nextDrawDate)}` : 'Active Draw Period'}
+              {nextDrawDate ? `Target Draw: ${formatDateReadable(nextDrawDate)}` : 'Upcoming Draw'}
             </p>
             <p>
-              {isPeriodLocked ? 'Status: Locked until next draw' : 'Status: Ready to generate'}
+              {isPeriodLocked ? 'Status: Generated for this draw' : 'Status: Ready to generate'}
             </p>
           </div>
         </div>
@@ -340,18 +432,22 @@ export const GameSection: React.FC<GameSectionProps> = ({
           >
             {isPeriodLocked ? <Lock className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
             {generating
-              ? 'Computing Period Set...'
+              ? 'Generating Draw Set...'
               : isPeriodLocked
-                ? `${buttonLabel} (Locked for Period)`
+                ? nextDrawDate
+                  ? `Generated for ${formatDateReadable(nextDrawDate)}`
+                  : `${buttonLabel} (Generated)`
                 : buttonLabel}
           </button>
 
           <p className="text-xs text-slate-400">
             {isPeriodLocked
               ? nextDrawDate
-                ? `One set per draw period · unlocks after the ${formatDateReadable(nextDrawDate)} draw is synced`
-                : 'One set per draw period · unlocks on the next official drawing'
-              : 'Generates one fixed set for the current draw period'}
+                ? `Locked for the ${formatDateReadable(nextDrawDate)} draw · button resets automatically for the next draw`
+                : 'Locked for this draw · button resets automatically for the next draw'
+              : nextDrawDate
+                ? `Generates 1 dedicated set for the ${formatDateWithWeekday(nextDrawDate)} draw`
+                : 'Generates 1 dedicated set for the upcoming draw'}
           </p>
         </div>
 
@@ -366,12 +462,14 @@ export const GameSection: React.FC<GameSectionProps> = ({
                   const insight = lockedSelection.ballInsights.find(
                     (b) => !b.isBonus && b.number === ball
                   );
+                  const isMatched = customEvalResult?.matchedWhiteBalls.includes(ball) ?? false;
                   return (
                     <LotteryBall
                       key={ball}
                       number={ball}
                       variant="white"
                       size="lg"
+                      matched={isMatched}
                       sublabel={insight ? `${insight.historicalCount}x` : undefined}
                     />
                   );
@@ -386,13 +484,14 @@ export const GameSection: React.FC<GameSectionProps> = ({
                       number={lockedSelection.bonusBall}
                       variant={bonusVariant}
                       size="lg"
+                      matched={customEvalResult?.matchedBonus ?? false}
                       sublabel={bonusInsight ? `${bonusInsight.historicalCount}x` : undefined}
                     />
                   );
                 })()}
               </div>
 
-              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                 <div className="flex items-center gap-3 font-mono tabular-nums">
                   <span>Sum {lockedSelection.sum}</span>
                   <span aria-hidden="true">·</span>
@@ -402,6 +501,19 @@ export const GameSection: React.FC<GameSectionProps> = ({
                   <span aria-hidden="true">·</span>
                   <span>Alignment {lockedSelection.empiricalAlignmentScore}/100</span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAccuracyChecker((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700/80 text-slate-200 hover:text-white hover:border-slate-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Target className="w-3.5 h-3.5 text-emerald-400" />
+                  Assess Accuracy
+                  {showAccuracyChecker ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -424,13 +536,116 @@ export const GameSection: React.FC<GameSectionProps> = ({
               </div>
             </div>
 
+            {/* Interactive Accuracy Checker for This Generated Draw */}
+            {showAccuracyChecker && (
+              <div className="rounded-lg bg-[#111827] border border-slate-800/90 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-200">
+                      Check Accuracy Against Actual Draw Numbers
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Enter the official numbers once drawn (or sync official feeds) to score exact matches, near-misses (±1), and structural accuracy.
+                    </p>
+                  </div>
+                  {onSyncLatest && (
+                    <button
+                      type="button"
+                      onClick={() => onSyncLatest()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Sync Official Result
+                    </button>
+                  )}
+                </div>
+
+                <form onSubmit={handleEvaluateCustomDraw} className="flex flex-wrap items-end gap-3">
+                  <div className="flex-1 min-w-[200px]">
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      5 Actual White Balls (1–{summary.config.whiteBallMax}, space or comma separated)
+                    </label>
+                    <input
+                      type="text"
+                      value={customWhiteInput}
+                      onChange={(e) => setCustomWhiteInput(e.target.value)}
+                      placeholder="e.g. 04 19 28 45 62"
+                      className="w-full px-3 py-1.5 rounded-md bg-[#0D131F] border border-slate-700 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-slate-500"
+                    />
+                  </div>
+                  <div className="w-32">
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {summary.config.bonusName} (1–{summary.config.bonusBallMax})
+                    </label>
+                    <input
+                      type="text"
+                      value={customBonusInput}
+                      onChange={(e) => setCustomBonusInput(e.target.value)}
+                      placeholder="e.g. 12"
+                      className="w-full px-3 py-1.5 rounded-md bg-[#0D131F] border border-slate-700 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-slate-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={checkingCustom}
+                    className="px-4 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingCustom ? 'Evaluating...' : 'Evaluate Accuracy'}
+                  </button>
+                </form>
+
+                {customEvalError && <p className="text-xs text-rose-400">{customEvalError}</p>}
+
+                {customEvalResult && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-slate-800/80 text-xs">
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">White Matches</p>
+                      <p className="font-mono font-semibold text-emerald-400 mt-0.5">
+                        {customEvalResult.matchedWhiteCount} / 5
+                      </p>
+                    </div>
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">{summary.config.bonusName}</p>
+                      <p className={`font-mono font-semibold mt-0.5 ${customEvalResult.matchedBonus ? 'text-emerald-400' : 'text-slate-300'}`}>
+                        {customEvalResult.matchedBonus ? 'Hit' : 'Miss'}
+                      </p>
+                    </div>
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">Ball Accuracy</p>
+                      <p className="font-mono font-semibold text-slate-100 mt-0.5">
+                        {customEvalResult.ballAccuracyPct}%
+                      </p>
+                    </div>
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">Near-Miss (±1)</p>
+                      <p className="font-mono font-semibold text-slate-100 mt-0.5">
+                        {customEvalResult.nearMissWhiteCount} balls
+                      </p>
+                    </div>
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">Sum Delta</p>
+                      <p className="font-mono font-semibold text-slate-100 mt-0.5">
+                        ±{customEvalResult.sumError} ({customEvalResult.parityMatch ? 'Parity ✓' : 'Parity ✗'})
+                      </p>
+                    </div>
+                    <div className="rounded bg-[#0D131F] border border-slate-800 px-2.5 py-2">
+                      <p className="text-[11px] text-slate-400">Tier</p>
+                      <p className="font-mono font-semibold text-slate-100 mt-0.5 truncate" title={customEvalResult.prizeTier}>
+                        {customEvalResult.prizeTier}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {lockMessage && (
               <p className="text-xs text-slate-300">{lockMessage}</p>
             )}
 
             <p className="text-xs text-slate-500">
               {randomnessNote ??
-                `Locked for the current draw period based on historical statistical alignment across ${lockedSelection.drawsAnalyzed.toLocaleString()} draws. Every valid ticket still carries identical uniform odds (${summary.config.jackpotOdds}) because lottery drawings are independent random events.`}
+                `Generated and locked for this specific draw based on historical statistical alignment across ${lockedSelection.drawsAnalyzed.toLocaleString()} prior draws. Every valid ticket still carries identical uniform odds (${summary.config.jackpotOdds}) because lottery drawings are independent random events.`}
             </p>
           </div>
         )}
@@ -485,65 +700,257 @@ export const GameSection: React.FC<GameSectionProps> = ({
           </div>
         )}
 
-        {/* Per-Draw Period Lock History (2x/wk MM, 3x/wk PB) */}
-        {periodPickHistory && periodPickHistory.length > 0 && (
-          <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-medium text-slate-300">
-                Sequential Per-Period Outcomes ({drawsPerWeek} locked draws/week)
+        {/* Per-Draw Next-Draw Accuracy & Outcomes */}
+        <div className="pt-4 border-t border-slate-800/80 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-slate-200">
+                Per-Draw Next-Generated-Draw Accuracy ({drawsPerWeek} draws/week)
               </p>
-              <p className="text-xs text-slate-500 font-mono tabular-nums">
-                Each period incorporates all prior official draws
+              <p className="text-[11px] text-slate-400">
+                Out-of-sample evaluation: each draw uses only strictly prior draws to generate the next draw and compares against the actual official result.
               </p>
             </div>
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#111827] border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('walkforward')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  historyTab === 'walkforward'
+                    ? 'bg-slate-800 text-slate-50'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Walk-Forward (Last {accuracySummary?.evaluatedDraws ?? 10})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('generated')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  historyTab === 'generated'
+                    ? 'bg-slate-800 text-slate-50'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Saved Draws ({periodPickHistory.length})
+              </button>
+            </div>
+          </div>
+
+          {/* Rolling Walk-Forward Accuracy KPI Strip */}
+          {accuracySummary && accuracySummary.evaluatedDraws > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Avg White Matches</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {accuracySummary.avgWhiteMatches} / 5
+                  <span className="text-[10px] text-slate-500 ml-1">
+                    (rand {accuracySummary.randomExpectedWhiteMatches})
+                  </span>
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">{summary.config.bonusName} Hit Rate</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {accuracySummary.bonusHitRatePct}%
+                  <span className="text-[10px] text-slate-500 ml-1">
+                    (rand {accuracySummary.randomExpectedBonusHitRatePct}%)
+                  </span>
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Draws w/ ≥1 Match</p>
+                <p className="font-mono font-semibold text-emerald-400 tabular-nums mt-0.5">
+                  {accuracySummary.atLeastOneMatchRatePct}%
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Avg Near-Miss (±1)</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {accuracySummary.avgNearMisses} / draw
+                </p>
+              </div>
+              <div className="rounded-md bg-[#111827] border border-slate-800/80 px-3 py-2">
+                <p className="text-slate-400">Parity / Sum Error</p>
+                <p className="font-mono font-semibold text-slate-100 tabular-nums mt-0.5">
+                  {accuracySummary.parityMatchRatePct}% · ±{accuracySummary.avgSumError}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {historyTab === 'walkforward' ? (
+            accuracyLoading && !accuracySummary ? (
+              <div className="h-24 rounded-lg bg-[#111827] border border-slate-800/80 animate-pulse" />
+            ) : accuracySummary && accuracySummary.recentEvaluations.length > 0 ? (
+              <div className="border border-slate-800/80 rounded-lg overflow-x-auto">
+                <table className="w-full text-left text-xs min-w-[680px]">
+                  <thead className="bg-[#111827] text-slate-400 border-b border-slate-800/80">
+                    <tr>
+                      <th className="py-2 px-3 font-medium">Target Draw</th>
+                      <th className="py-2 px-3 font-medium">Next Generated Draw</th>
+                      <th className="py-2 px-3 font-medium">Actual Official Draw</th>
+                      <th className="py-2 px-3 font-medium text-right">Matches</th>
+                      <th className="py-2 px-3 font-medium text-right">Near (±1)</th>
+                      <th className="py-2 px-3 font-medium text-right">Sum Δ / Parity</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {accuracySummary.recentEvaluations.map((ev) => {
+                      const matchedSet = new Set(ev.accuracy?.matchedWhiteBalls ?? []);
+                      return (
+                        <tr key={ev.asOfDrawDate} className="hover:bg-slate-800/25">
+                          <td className="py-2 px-3 font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                            <div>{formatDateWithWeekday(ev.targetDrawDate)}</div>
+                            <div className="text-[10px] text-slate-500">
+                              from {ev.asOfDrawDate}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="flex items-center gap-1">
+                              {ev.generatedDraw.whiteBalls.map((n) => (
+                                <LotteryBall
+                                  key={n}
+                                  number={n}
+                                  size="xs"
+                                  matched={matchedSet.has(n)}
+                                />
+                              ))}
+                              <span className="text-slate-600 font-mono px-0.5">+</span>
+                              <LotteryBall
+                                number={ev.generatedDraw.bonusBall}
+                                variant={bonusVariant}
+                                size="xs"
+                                matched={ev.accuracy?.matchedBonus ?? false}
+                              />
+                            </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            {ev.actualNextDraw ? (
+                              <div className="flex items-center gap-1">
+                                {ev.actualNextDraw.whiteBalls.map((n) => (
+                                  <LotteryBall key={n} number={n} size="xs" />
+                                ))}
+                                <span className="text-slate-600 font-mono px-0.5">+</span>
+                                <LotteryBall
+                                  number={ev.actualNextDraw.bonusBall}
+                                  variant={bonusVariant}
+                                  size="xs"
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">Pending</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            {ev.accuracy ? (
+                              <span
+                                className={
+                                  ev.accuracy.matchedWhiteCount > 0 || ev.accuracy.matchedBonus
+                                    ? 'text-emerald-400 font-semibold'
+                                    : 'text-slate-400'
+                                }
+                              >
+                                {ev.accuracy.matchedWhiteCount}/5
+                                {ev.accuracy.matchedBonus ? ' + Bonus' : ''}
+                                <span className="text-slate-500 ml-1">
+                                  ({ev.accuracy.ballAccuracyPct}%)
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                            {ev.accuracy?.nearMissWhiteCount ?? 0}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                            {ev.accuracy
+                              ? `±${ev.accuracy.sumError} · ${ev.accuracy.parityMatch ? 'Match' : 'Off'}`
+                              : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Not enough historical draws yet for walk-forward evaluation.</p>
+            )
+          ) : periodPickHistory && periodPickHistory.length > 0 ? (
             <div className="border border-slate-800/80 rounded-lg overflow-x-auto">
-              <table className="w-full text-left text-xs min-w-[540px]">
+              <table className="w-full text-left text-xs min-w-[600px]">
                 <thead className="bg-[#111827] text-slate-400 border-b border-slate-800/80">
                   <tr>
                     <th className="py-2 px-3 font-medium">Target Draw</th>
-                    <th className="py-2 px-3 font-medium">Locked Optimal Set</th>
+                    <th className="py-2 px-3 font-medium">Generated Set</th>
                     <th className="py-2 px-3 font-medium text-right">Prior Draws</th>
                     <th className="py-2 px-3 font-medium text-right">Alignment</th>
-                    <th className="py-2 px-3 font-medium text-right">Outcome</th>
+                    <th className="py-2 px-3 font-medium text-right">Accuracy / Outcome</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {periodPickHistory.slice(0, 6).map((item) => (
-                    <tr key={item.periodKey} className="hover:bg-slate-800/25">
-                      <td className="py-2 px-3 font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                        {formatDateWithWeekday(item.targetDrawDate)}
-                      </td>
-                      <td className="py-2 px-3">
-                        <div className="flex items-center gap-1">
-                          {item.whiteBalls.map((n) => (
-                            <LotteryBall key={n} number={n} size="xs" />
-                          ))}
-                          <span className="text-slate-600 font-mono px-0.5">+</span>
-                          <LotteryBall number={item.bonusBall} variant={bonusVariant} size="xs" />
-                        </div>
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
-                        {item.drawsAnalyzed.toLocaleString()}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
-                        {item.empiricalAlignmentScore}/100
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        {item.actualDraw ? (
-                          <span className="text-emerald-400">
-                            {item.matchedWhiteCount}/5{item.matchedBonus ? ' + Bonus' : ''}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">Pending draw</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {periodPickHistory.slice(0, 8).map((item) => {
+                    const matchedSet = new Set(item.accuracy?.matchedWhiteBalls ?? []);
+                    return (
+                      <tr key={`${item.periodKey}-${item.generatedAt}`} className="hover:bg-slate-800/25">
+                        <td className="py-2 px-3 font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                          {formatDateWithWeekday(item.targetDrawDate)}
+                        </td>
+                        <td className="py-2 px-3">
+                          <div className="flex items-center gap-1">
+                            {item.whiteBalls.map((n) => (
+                              <LotteryBall
+                                key={n}
+                                number={n}
+                                size="xs"
+                                matched={matchedSet.has(n)}
+                              />
+                            ))}
+                            <span className="text-slate-600 font-mono px-0.5">+</span>
+                            <LotteryBall
+                              number={item.bonusBall}
+                              variant={bonusVariant}
+                              size="xs"
+                              matched={item.accuracy?.matchedBonus ?? false}
+                            />
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-400">
+                          {item.drawsAnalyzed.toLocaleString()}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                          {item.empiricalAlignmentScore}/100
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {item.accuracy ? (
+                            <span
+                              className={
+                                item.accuracy.matchedWhiteCount > 0 || item.accuracy.matchedBonus
+                                  ? 'text-emerald-400 font-semibold'
+                                  : 'text-slate-300'
+                              }
+                            >
+                              {item.accuracy.matchedWhiteCount}/5
+                              {item.accuracy.matchedBonus ? ' + Bonus' : ''} ({item.accuracy.ballAccuracyPct}%)
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">Pending draw</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
-          </div>
-        )}
+          ) : (
+            <p className="text-xs text-slate-500">
+              No saved draws yet. Click &ldquo;{buttonLabel}&rdquo; above to generate and lock a set for the upcoming draw.
+            </p>
+          )}
+        </div>
       </div>
 
       {/* AI Statistical Period Synthesis (One Locked Set Per Lookback Period) */}

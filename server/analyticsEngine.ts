@@ -3,6 +3,7 @@ import type {
   AiPeriodSynthesisResult,
   CoOccurrencePair,
   CoOccurrenceTriplet,
+  DrawAccuracyMetrics,
   GameAnalytics,
   GameId,
   GameSummaryCardData,
@@ -12,11 +13,13 @@ import type {
   LotteryDatabase,
   LotteryDraw,
   MarkovTransition,
+  NextDrawAccuracyReport,
   NumberStat,
   PatternRecognitionProfile,
   PeriodHistoryEntry,
   PositionalStat,
   SumDistributionBucket,
+  WalkForwardAccuracySummary,
 } from '../src/types/lottery.ts';
 import { computeNextDrawDate, GAME_CONFIGS, persistDatabase } from './lotteryData.ts';
 
@@ -33,7 +36,7 @@ import { computeNextDrawDate, GAME_CONFIGS, persistDatabase } from './lotteryDat
  * metrics and locks that single selection until the next official drawing result is synced.
  */
 const RANDOMNESS_NOTE =
-  'This single set is locked for the current draw period based on historical empirical alignment across all tracked metrics. Every valid ticket still holds identical uniform mathematical odds—lottery drawings remain independent random events.';
+  'This single set is generated and locked specifically for this upcoming draw based on historical empirical alignment across all tracked metrics. Every valid ticket still holds identical uniform mathematical odds—lottery drawings remain independent random events.';
 
 function getDrawsForWindow(allDraws: LotteryDraw[], window: LookbackWindow): LotteryDraw[] {
   if (window === '50') return allDraws.slice(0, 50);
@@ -364,8 +367,104 @@ function computeSumAndParity(draws: LotteryDraw[]): {
   };
 }
 
+/**
+ * Returns the unique key for the upcoming draw (the target draw date YYYY-MM-DD),
+ * ensuring each generated draw is tied to its specific drawing rather than a broader period,
+ * and automatically resets for the next draw once the draw passes or is synced.
+ */
 export function getCurrentPeriodKey(db: LotteryDatabase, gameId: GameId): string {
-  return db.games[gameId].draws[0]?.drawDate ?? 'initial';
+  const entry = db.games[gameId];
+  const lastDrawDate = entry.draws[0]?.drawDate ?? null;
+  const nextDrawDate = computeNextDrawDate(gameId, lastDrawDate, entry.jackpot.nextDrawingDate);
+  return nextDrawDate ?? lastDrawDate ?? 'initial';
+}
+
+function findLockedPickForDraw(
+  entry: LotteryDatabase['games'][GameId],
+  targetDrawKey: string
+): LockedPeriodSelection | null {
+  const picks = entry.lockedPeriodPicks ?? {};
+  if (picks[targetDrawKey]) {
+    return picks[targetDrawKey];
+  }
+  for (const pick of Object.values(picks)) {
+    if (pick.nextDrawDate === targetDrawKey) {
+      return pick;
+    }
+  }
+  return null;
+}
+
+function getPrizeTierLabel(
+  gameId: GameId,
+  matchedWhite: number,
+  matchedBonus: boolean
+): string {
+  if (matchedWhite === 5 && matchedBonus) return 'Jackpot';
+  if (matchedWhite === 5) return '2nd Prize (5 White)';
+  if (matchedWhite === 4 && matchedBonus) return '3rd Prize (4 + Bonus)';
+  if (matchedWhite === 4) return '4th Prize (4 White)';
+  if (matchedWhite === 3 && matchedBonus) return '5th Prize (3 + Bonus)';
+  if (matchedWhite === 3) return '6th Prize (3 White)';
+  if (matchedWhite === 2 && matchedBonus) return '7th Prize (2 + Bonus)';
+  if (matchedWhite === 1 && matchedBonus) return '8th Prize (1 + Bonus)';
+  if (matchedBonus) return gameId === 'megamillions' ? 'Bonus Match (MB)' : 'Bonus Match (PB)';
+  if (matchedWhite >= 1) return `${matchedWhite} White (Non-Prize)`;
+  return 'No Match';
+}
+
+export function evaluateDrawAccuracy(
+  gameId: GameId,
+  predictedWhite: number[],
+  predictedBonus: number,
+  actualDraw: LotteryDraw
+): DrawAccuracyMetrics {
+  const config = GAME_CONFIGS[gameId];
+  const actualSet = new Set(actualDraw.whiteBalls);
+  const matchedWhiteBalls = predictedWhite.filter((n) => actualSet.has(n)).sort((a, b) => a - b);
+  const matchedWhiteCount = matchedWhiteBalls.length;
+  const matchedBonus = predictedBonus === actualDraw.bonusBall;
+
+  let nearMissWhiteCount = 0;
+  for (const ball of predictedWhite) {
+    if (actualSet.has(ball)) continue;
+    if (actualSet.has(ball - 1) || actualSet.has(ball + 1)) {
+      nearMissWhiteCount += 1;
+    }
+  }
+
+  const predictedSum = predictedWhite.reduce((acc, n) => acc + n, 0);
+  const actualSum = actualDraw.whiteBalls.reduce((acc, n) => acc + n, 0);
+  const sumError = Math.abs(predictedSum - actualSum);
+
+  const predictedOddCount = predictedWhite.filter((n) => n % 2 === 1).length;
+  const actualOddCount = actualDraw.whiteBalls.filter((n) => n % 2 === 1).length;
+  const parityMatch = predictedOddCount === actualOddCount;
+
+  const lowMidpoint = Math.floor(config.whiteBallMax / 2);
+  const predictedLow = predictedWhite.filter((n) => n <= lowMidpoint).length;
+  const actualLow = actualDraw.whiteBalls.filter((n) => n <= lowMidpoint).length;
+  const highLowMatch = predictedLow === actualLow;
+
+  const ballAccuracyPct = Number(
+    (((matchedWhiteCount + (matchedBonus ? 1 : 0)) / 6) * 100).toFixed(1)
+  );
+
+  return {
+    matchedWhiteBalls,
+    matchedWhiteCount,
+    matchedBonus,
+    nearMissWhiteCount,
+    predictedSum,
+    actualSum,
+    sumError,
+    predictedOddCount,
+    actualOddCount,
+    parityMatch,
+    highLowMatch,
+    prizeTier: getPrizeTierLabel(gameId, matchedWhiteCount, matchedBonus),
+    ballAccuracyPct,
+  };
 }
 
 interface PatternRecognitionInternal {
@@ -578,20 +677,19 @@ function buildPeriodPickHistory(db: LotteryDatabase, gameId: GameId): PeriodHist
   const drawsByDate = new Map(entry.draws.map((d) => [d.drawDate, d]));
 
   return Object.values(picks)
-    .sort((a, b) => b.periodKey.localeCompare(a.periodKey))
-    .slice(0, 12)
     .map((pick) => {
-      const targetDate = pick.nextDrawDate ?? computeNextDrawDate(gameId, pick.periodKey);
+      const targetDate =
+        pick.nextDrawDate ??
+        computeNextDrawDate(gameId, pick.basedOnDrawDate ?? pick.periodKey, null, {
+          anchorToToday: false,
+        });
       const actualDraw = targetDate ? (drawsByDate.get(targetDate) ?? null) : null;
-      let matchedWhiteCount: number | undefined;
-      let matchedBonus: boolean | undefined;
-      if (actualDraw) {
-        const actualSet = new Set(actualDraw.whiteBalls);
-        matchedWhiteCount = pick.whiteBalls.filter((n) => actualSet.has(n)).length;
-        matchedBonus = pick.bonusBall === actualDraw.bonusBall;
-      }
+      const accuracy = actualDraw
+        ? evaluateDrawAccuracy(gameId, pick.whiteBalls, pick.bonusBall, actualDraw)
+        : null;
       return {
         periodKey: pick.periodKey,
+        basedOnDrawDate: pick.basedOnDrawDate,
         targetDrawDate: targetDate,
         drawsAnalyzed: pick.drawsAnalyzed,
         whiteBalls: pick.whiteBalls,
@@ -599,10 +697,15 @@ function buildPeriodPickHistory(db: LotteryDatabase, gameId: GameId): PeriodHist
         empiricalAlignmentScore: pick.empiricalAlignmentScore,
         generatedAt: pick.generatedAt,
         actualDraw,
-        matchedWhiteCount,
-        matchedBonus,
+        matchedWhiteCount: accuracy?.matchedWhiteCount,
+        matchedBonus: accuracy?.matchedBonus,
+        accuracy,
       };
-    });
+    })
+    .sort((a, b) =>
+      (b.targetDrawDate ?? b.periodKey).localeCompare(a.targetDrawDate ?? a.periodKey)
+    )
+    .slice(0, 12);
 }
 
 export function buildGameSummary(
@@ -700,7 +803,7 @@ export function computeGameAnalytics(
     entry.jackpot.nextDrawingDate
   );
 
-  const lockedPeriodSelection = entry.lockedPeriodPicks?.[currentPeriodKey] ?? null;
+  const lockedPeriodSelection = findLockedPickForDraw(entry, currentPeriodKey);
   const periodPickHistory = buildPeriodPickHistory(db, gameId);
 
   const lockedAiSyntheses: Partial<Record<LookbackWindow, AiPeriodSynthesisResult>> = {};
@@ -758,20 +861,15 @@ function minMaxNormalize(values: number[]): number[] {
  *   - Calibrated consecutive-pair and repeat-from-previous-draw affinity
  * Locks strictly ONE optimal combination per official draw period (2x/wk MM, 3x/wk PB).
  */
-function computeDeterministicPeriodSelection(
-  db: LotteryDatabase,
-  gameId: GameId
+function computeDeterministicSelectionFromDraws(
+  gameId: GameId,
+  allDraws: LotteryDraw[],
+  periodKey: string,
+  nextDrawDate: string | null
 ): LockedPeriodSelection {
   const config = GAME_CONFIGS[gameId];
-  const entry = db.games[gameId];
-  const allDraws = entry.draws;
   const recentDraws = allDraws.slice(0, 200);
-  const periodKey = getCurrentPeriodKey(db, gameId);
-  const nextDrawDate = computeNextDrawDate(
-    gameId,
-    allDraws[0]?.drawDate ?? null,
-    entry.jackpot.nextDrawingDate
-  );
+  const basedOnDrawDate = allDraws[0]?.drawDate ?? undefined;
 
   const whiteAll = computeBallStats(
     allDraws,
@@ -984,6 +1082,7 @@ function computeDeterministicPeriodSelection(
     id: crypto.randomUUID(),
     gameId,
     periodKey,
+    basedOnDrawDate,
     nextDrawDate,
     whiteBalls: bestCombo,
     bonusBall: bestBonus,
@@ -1023,17 +1122,31 @@ function computeDeterministicPeriodSelection(
   };
 }
 
+function computeDeterministicPeriodSelection(
+  db: LotteryDatabase,
+  gameId: GameId
+): LockedPeriodSelection {
+  const entry = db.games[gameId];
+  const periodKey = getCurrentPeriodKey(db, gameId);
+  const nextDrawDate = computeNextDrawDate(
+    gameId,
+    entry.draws[0]?.drawDate ?? null,
+    entry.jackpot.nextDrawingDate
+  );
+  return computeDeterministicSelectionFromDraws(gameId, entry.draws, periodKey, nextDrawDate);
+}
+
 /**
- * Generates (once) and permanently locks a single deterministic set for the current
- * draw period. Subsequent calls within the same draw period always return the exact
- * same locked selection without generating new numbers until a new official draw is synced.
+ * Generates (once) and locks a single deterministic set specifically for the upcoming draw
+ * (`targetDrawDate`). Once that draw completes or the next draw arrives, the target key
+ * advances automatically and the Generate button resets for the next draw.
  */
 export async function getOrCreateLockedPeriodSelection(
   db: LotteryDatabase,
   gameId: GameId
 ): Promise<GenerateResponse> {
   const entry = db.games[gameId];
-  const periodKey = getCurrentPeriodKey(db, gameId);
+  const targetDrawKey = getCurrentPeriodKey(db, gameId);
   const nextDrawDate = computeNextDrawDate(
     gameId,
     entry.draws[0]?.drawDate ?? null,
@@ -1044,58 +1157,190 @@ export async function getOrCreateLockedPeriodSelection(
     entry.lockedPeriodPicks = {};
   }
 
-  const existing = entry.lockedPeriodPicks[periodKey];
+  const existing = findLockedPickForDraw(entry, targetDrawKey);
   if (existing) {
     return {
       gameId,
-      periodKey,
+      periodKey: targetDrawKey,
       nextDrawDate: existing.nextDrawDate ?? nextDrawDate,
       alreadyLocked: true,
       selection: existing,
       lockStatusMessage: nextDrawDate
-        ? `Locked for the ${nextDrawDate} drawing period. A new set can only be generated after the next official drawing is recorded.`
-        : 'Locked for the current drawing period until the next official drawing result is synced.',
+        ? `Locked for the ${nextDrawDate} draw. The Generate button will automatically reset for the following draw.`
+        : 'Locked for the upcoming draw. The Generate button will reset for the next draw.',
       randomnessNote: RANDOMNESS_NOTE,
     };
   }
 
   const selection = computeDeterministicPeriodSelection(db, gameId);
-  entry.lockedPeriodPicks[periodKey] = selection;
+  entry.lockedPeriodPicks[targetDrawKey] = selection;
   await persistDatabase(db);
 
   return {
     gameId,
-    periodKey,
+    periodKey: targetDrawKey,
     nextDrawDate,
     alreadyLocked: false,
     selection,
     lockStatusMessage: nextDrawDate
-      ? `Generated and locked for the ${nextDrawDate} drawing period (${GAME_CONFIGS[gameId].drawsPerWeek}x/week cadence). No other numbers will be generated until the next official draw.`
-      : 'Generated and locked for the current drawing period until the next official draw.',
+      ? `Generated and locked for the ${nextDrawDate} draw. The Generate button will automatically reset for the next draw.`
+      : 'Generated and locked for the upcoming draw. The Generate button will reset for the next draw.',
     randomnessNote: RANDOMNESS_NOTE,
   };
 }
 
+// In-memory cache for walk-forward per-draw accuracy reports (deterministic for a given draw history)
+const accuracyReportCache = new Map<string, NextDrawAccuracyReport>();
+const walkForwardSummaryCache = new Map<string, WalkForwardAccuracySummary>();
+
 /**
- * Ensures the current active draw period for each game (2x/wk Mega Millions, 3x/wk Powerball)
- * has its single optimal selection locked using all previous official draws.
- * Called automatically after each draw-night sync so no draw period is missed.
+ * Given any recorded draw (`asOfDrawDate`), computes the next generated draw using strictly
+ * historical draws up to and including `asOfDrawDate` (zero future leakage), and evaluates
+ * its exact accuracy against the actual next official draw (if that draw has already occurred).
  */
-export async function autoLockCurrentPeriods(db: LotteryDatabase): Promise<void> {
-  let mutated = false;
-  for (const gameId of ['megamillions', 'powerball'] as const) {
-    const entry = db.games[gameId];
-    if (entry.draws.length === 0) continue;
-    const periodKey = getCurrentPeriodKey(db, gameId);
-    if (!entry.lockedPeriodPicks) {
-      entry.lockedPeriodPicks = {};
-    }
-    if (!entry.lockedPeriodPicks[periodKey]) {
-      entry.lockedPeriodPicks[periodKey] = computeDeterministicPeriodSelection(db, gameId);
-      mutated = true;
+export function computeNextDrawAccuracyForDraw(
+  db: LotteryDatabase,
+  gameId: GameId,
+  asOfDrawDate: string
+): NextDrawAccuracyReport | null {
+  const entry = db.games[gameId];
+  const idx = entry.draws.findIndex((d) => d.drawDate === asOfDrawDate);
+  if (idx === -1) return null;
+
+  const priorDraws = entry.draws.slice(idx);
+  if (priorDraws.length === 0) return null;
+
+  const actualNextDraw = idx > 0 ? entry.draws[idx - 1] : null;
+  const targetDrawDate = actualNextDraw
+    ? actualNextDraw.drawDate
+    : computeNextDrawDate(gameId, asOfDrawDate, entry.jackpot.nextDrawingDate);
+
+  const lockedPick = targetDrawDate ? findLockedPickForDraw(entry, targetDrawDate) : null;
+  const cacheKey = `${gameId}:${asOfDrawDate}:${entry.draws.length}:${actualNextDraw?.drawDate ?? 'pending'}:${lockedPick?.id ?? 'model'}`;
+  const cached = accuracyReportCache.get(cacheKey);
+  if (cached) return cached;
+
+  let generatedDraw: NextDrawAccuracyReport['generatedDraw'];
+  if (lockedPick) {
+    generatedDraw = {
+      whiteBalls: lockedPick.whiteBalls,
+      bonusBall: lockedPick.bonusBall,
+      sum: lockedPick.sum,
+      oddCount: lockedPick.oddCount,
+      evenCount: lockedPick.evenCount,
+      empiricalAlignmentScore: lockedPick.empiricalAlignmentScore,
+      source: 'locked_user_pick',
+    };
+  } else {
+    const simulated = computeDeterministicSelectionFromDraws(
+      gameId,
+      priorDraws,
+      targetDrawDate ?? asOfDrawDate,
+      targetDrawDate
+    );
+    generatedDraw = {
+      whiteBalls: simulated.whiteBalls,
+      bonusBall: simulated.bonusBall,
+      sum: simulated.sum,
+      oddCount: simulated.oddCount,
+      evenCount: simulated.evenCount,
+      empiricalAlignmentScore: simulated.empiricalAlignmentScore,
+      source: 'walk_forward_model',
+    };
+  }
+
+  const accuracy = actualNextDraw
+    ? evaluateDrawAccuracy(gameId, generatedDraw.whiteBalls, generatedDraw.bonusBall, actualNextDraw)
+    : null;
+
+  const report: NextDrawAccuracyReport = {
+    gameId,
+    asOfDrawDate,
+    targetDrawDate,
+    drawsUsedForModel: priorDraws.length,
+    generatedDraw,
+    actualNextDraw,
+    accuracy,
+    status: actualNextDraw ? 'evaluated' : 'pending',
+  };
+
+  if (accuracyReportCache.size > 400) {
+    accuracyReportCache.clear();
+  }
+  accuracyReportCache.set(cacheKey, report);
+  return report;
+}
+
+/**
+ * Computes a rolling out-of-sample walk-forward accuracy summary over the last `lookbackCount`
+ * completed drawings, comparing each generated next draw against the actual official result
+ * and against the theoretical uniform random baseline.
+ */
+export function computeWalkForwardAccuracySummary(
+  db: LotteryDatabase,
+  gameId: GameId,
+  lookbackCount = 10
+): WalkForwardAccuracySummary {
+  const entry = db.games[gameId];
+  const config = GAME_CONFIGS[gameId];
+  const count = Math.min(Math.max(1, lookbackCount), Math.max(0, entry.draws.length - 1), 25);
+  const latestDate = entry.draws[0]?.drawDate ?? 'none';
+  const lockedCount = Object.keys(entry.lockedPeriodPicks ?? {}).length;
+  const cacheKey = `${gameId}:${latestDate}:${entry.draws.length}:${count}:${lockedCount}`;
+
+  const cached = walkForwardSummaryCache.get(cacheKey);
+  if (cached) return cached;
+
+  const recentEvaluations: NextDrawAccuracyReport[] = [];
+  for (let i = 1; i <= count; i++) {
+    const asOfDate = entry.draws[i]?.drawDate;
+    if (!asOfDate) break;
+    const report = computeNextDrawAccuracyForDraw(db, gameId, asOfDate);
+    if (report && report.accuracy) {
+      recentEvaluations.push(report);
     }
   }
-  if (mutated) {
-    await persistDatabase(db);
+
+  const evaluatedDraws = recentEvaluations.length;
+  const denom = Math.max(evaluatedDraws, 1);
+
+  let whiteSum = 0;
+  let bonusHits = 0;
+  let atLeastOne = 0;
+  let nearMissSum = 0;
+  let sumErrTotal = 0;
+  let parityMatches = 0;
+  let bestWhiteMatch = 0;
+
+  for (const ev of recentEvaluations) {
+    const acc = ev.accuracy!;
+    whiteSum += acc.matchedWhiteCount;
+    if (acc.matchedBonus) bonusHits += 1;
+    if (acc.matchedWhiteCount >= 1 || acc.matchedBonus) atLeastOne += 1;
+    nearMissSum += acc.nearMissWhiteCount;
+    sumErrTotal += acc.sumError;
+    if (acc.parityMatch) parityMatches += 1;
+    if (acc.matchedWhiteCount > bestWhiteMatch) bestWhiteMatch = acc.matchedWhiteCount;
   }
+
+  const summary: WalkForwardAccuracySummary = {
+    gameId,
+    evaluatedDraws,
+    avgWhiteMatches: Number((whiteSum / denom).toFixed(2)),
+    randomExpectedWhiteMatches: Number(((5 * 5) / config.whiteBallMax).toFixed(2)),
+    bonusHitRatePct: Number(((bonusHits / denom) * 100).toFixed(1)),
+    randomExpectedBonusHitRatePct: Number((100 / config.bonusBallMax).toFixed(1)),
+    atLeastOneMatchRatePct: Number(((atLeastOne / denom) * 100).toFixed(1)),
+    avgNearMisses: Number((nearMissSum / denom).toFixed(2)),
+    avgSumError: Number((sumErrTotal / denom).toFixed(1)),
+    parityMatchRatePct: Number(((parityMatches / denom) * 100).toFixed(1)),
+    bestWhiteMatch,
+    recentEvaluations,
+  };
+
+  if (walkForwardSummaryCache.size > 40) {
+    walkForwardSummaryCache.clear();
+  }
+  walkForwardSummaryCache.set(cacheKey, summary);
+  return summary;
 }

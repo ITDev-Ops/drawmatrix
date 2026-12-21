@@ -201,6 +201,8 @@ export default function App() {
           loading={loadingMega}
           windowValue={megaWindow}
           onWindowChange={setMegaWindow}
+          onRefreshAnalytics={() => fetchGameAnalytics('megamillions', megaWindow)}
+          onSyncLatest={handleManualSync}
         />
 
         {/* Section 2: Powerball */}
@@ -210,6 +212,8 @@ export default function App() {
           loading={loadingPower}
           windowValue={powerWindow}
           onWindowChange={setPowerWindow}
+          onRefreshAnalytics={() => fetchGameAnalytics('powerball', powerWindow)}
+          onSyncLatest={handleManualSync}
         />
 
         {/* Section 3: Historical Draw Archive */}

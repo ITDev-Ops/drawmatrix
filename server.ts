@@ -8,9 +8,11 @@ import { createServer as createViteServer } from 'vite';
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 import { synthesizePeriodSetWithAi } from './server/aiSynthesizer.ts';
 import {
-  autoLockCurrentPeriods,
   buildGameSummary,
   computeGameAnalytics,
+  computeNextDrawAccuracyForDraw,
+  computeWalkForwardAccuracySummary,
+  evaluateDrawAccuracy,
   getOrCreateLockedPeriodSelection,
 } from './server/analyticsEngine.ts';
 import {
@@ -50,14 +52,13 @@ async function startServer() {
     console.error('Initial lottery sync warning:', err instanceof Error ? err.message : String(err));
   });
 
-  // Schedule per-draw-period background cron job (after every Tue/Fri MM & Mon/Wed/Sat PB draw)
+  // Schedule per-draw background cron job (after every Tue/Fri MM & Mon/Wed/Sat PB draw)
+  // Note: Syncing does NOT auto-lock the next draw so the Generate button resets for each new draw.
   cron.schedule(
     WEEKLY_CRON_EXPRESSION,
     async () => {
       try {
         const result = await syncLotteryData({ isWeeklyCron: true });
-        const db = await loadDatabase();
-        await autoLockCurrentPeriods(db);
         console.log(
           `[Per-Draw Lottery Sync] Completed at ${result.syncedAt} (+${result.addedDraws.megamillions} MM, +${result.addedDraws.powerball} PB)`
         );
@@ -103,7 +104,7 @@ async function startServer() {
     }
   });
 
-  // POST /api/generate/:game — Deterministic single set locked for the current draw period
+  // POST /api/generate/:game — Deterministic single set locked for the upcoming draw (resets for next draw)
   app.post('/api/generate/:game', async (req, res) => {
     const gameId = parseGameId(req.params.game);
     if (!gameId) {
@@ -116,8 +117,76 @@ async function startServer() {
       const result = await getOrCreateLockedPeriodSelection(db, gameId);
       res.json(result);
     } catch {
-      res.status(500).json({ error: 'Unable to compute draw period selection.' });
+      res.status(500).json({ error: 'Unable to compute draw selection.' });
     }
+  });
+
+  // GET /api/accuracy/:game — Walk-forward accuracy summary, or next-generated-draw accuracy for a specific draw (?asOfDate=YYYY-MM-DD)
+  app.get('/api/accuracy/:game', async (req, res) => {
+    const gameId = parseGameId(req.params.game);
+    if (!gameId) {
+      res.status(400).json({ error: 'Invalid game identifier. Expected megamillions or powerball.' });
+      return;
+    }
+
+    const asOfDate = typeof req.query.asOfDate === 'string' ? req.query.asOfDate.trim() : '';
+    const lookbackParam = Number.parseInt(String(req.query.lookback ?? '10'), 10);
+    const lookback = Number.isInteger(lookbackParam) ? Math.min(25, Math.max(1, lookbackParam)) : 10;
+
+    try {
+      const db = await ensureInitialDataLoaded();
+      if (asOfDate) {
+        const report = computeNextDrawAccuracyForDraw(db, gameId, asOfDate);
+        if (!report) {
+          res.status(404).json({ error: `Draw date ${asOfDate} not found for ${gameId}.` });
+          return;
+        }
+        res.json(report);
+        return;
+      }
+
+      const summary = computeWalkForwardAccuracySummary(db, gameId, lookback);
+      res.json(summary);
+    } catch {
+      res.status(500).json({ error: 'Unable to compute next-draw accuracy assessment.' });
+    }
+  });
+
+  // POST /api/accuracy/:game/evaluate — Score a generated draw against user-provided actual numbers
+  app.post('/api/accuracy/:game/evaluate', async (req, res) => {
+    const gameId = parseGameId(req.params.game);
+    if (!gameId) {
+      res.status(400).json({ error: 'Invalid game identifier. Expected megamillions or powerball.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const predictedWhite = Array.isArray(body.predictedWhite)
+      ? body.predictedWhite.map(Number).filter((n) => Number.isInteger(n))
+      : [];
+    const predictedBonus = Number(body.predictedBonus);
+    const actualWhite = Array.isArray(body.actualWhite)
+      ? body.actualWhite.map(Number).filter((n) => Number.isInteger(n))
+      : [];
+    const actualBonus = Number(body.actualBonus);
+    const drawDate = typeof body.drawDate === 'string' ? body.drawDate : new Date().toISOString().slice(0, 10);
+
+    if (
+      predictedWhite.length !== 5 ||
+      actualWhite.length !== 5 ||
+      !Number.isInteger(predictedBonus) ||
+      !Number.isInteger(actualBonus)
+    ) {
+      res.status(400).json({ error: 'Expected 5 predicted white balls, 1 predicted bonus, 5 actual white balls, and 1 actual bonus.' });
+      return;
+    }
+
+    const metrics = evaluateDrawAccuracy(gameId, predictedWhite, predictedBonus, {
+      drawDate,
+      whiteBalls: [...actualWhite].sort((a, b) => a - b),
+      bonusBall: actualBonus,
+    });
+    res.json(metrics);
   });
 
   // GET /api/draws/:game?limit=50&offset=0&search= — Paginated historical archive
@@ -207,11 +276,11 @@ async function startServer() {
   });
 
   // POST /api/sync — On-demand refresh from official public lottery endpoints
+  // Note: Does NOT auto-lock the next draw so the Generate button resets cleanly for each new draw.
   app.post('/api/sync', async (_req, res) => {
     try {
       const syncResult = await syncLotteryData();
       const db = await loadDatabase();
-      await autoLockCurrentPeriods(db);
       res.json({
         ...syncResult,
         megamillions: buildGameSummary(db, 'megamillions', 'all'),

@@ -130,8 +130,59 @@ export interface PatternRecognitionProfile {
   bonusMarkovTop: Array<{ number: number; score: number }>;
 }
 
+export interface DrawAccuracyMetrics {
+  matchedWhiteBalls: number[];
+  matchedWhiteCount: number;
+  matchedBonus: boolean;
+  nearMissWhiteCount: number; // Generated white balls within ±1 of an actual white ball (excluding exact matches)
+  predictedSum: number;
+  actualSum: number;
+  sumError: number;
+  predictedOddCount: number;
+  actualOddCount: number;
+  parityMatch: boolean;
+  highLowMatch: boolean;
+  prizeTier: string;
+  ballAccuracyPct: number; // (matchedWhiteCount + (matchedBonus ? 1 : 0)) / 6 * 100
+}
+
+export interface NextDrawAccuracyReport {
+  gameId: GameId;
+  asOfDrawDate: string; // The historical draw date used as the cutoff
+  targetDrawDate: string | null; // The next draw date being predicted
+  drawsUsedForModel: number;
+  generatedDraw: {
+    whiteBalls: number[];
+    bonusBall: number;
+    sum: number;
+    oddCount: number;
+    evenCount: number;
+    empiricalAlignmentScore: number;
+    source: 'locked_user_pick' | 'walk_forward_model';
+  };
+  actualNextDraw: LotteryDraw | null;
+  accuracy: DrawAccuracyMetrics | null;
+  status: 'evaluated' | 'pending';
+}
+
+export interface WalkForwardAccuracySummary {
+  gameId: GameId;
+  evaluatedDraws: number;
+  avgWhiteMatches: number;
+  randomExpectedWhiteMatches: number;
+  bonusHitRatePct: number;
+  randomExpectedBonusHitRatePct: number;
+  atLeastOneMatchRatePct: number;
+  avgNearMisses: number;
+  avgSumError: number;
+  parityMatchRatePct: number;
+  bestWhiteMatch: number;
+  recentEvaluations: NextDrawAccuracyReport[];
+}
+
 export interface PeriodHistoryEntry {
   periodKey: string;
+  basedOnDrawDate?: string;
   targetDrawDate: string | null;
   drawsAnalyzed: number;
   whiteBalls: number[];
@@ -141,6 +192,7 @@ export interface PeriodHistoryEntry {
   actualDraw?: LotteryDraw | null;
   matchedWhiteCount?: number;
   matchedBonus?: boolean;
+  accuracy?: DrawAccuracyMetrics | null;
 }
 
 export interface GameAnalytics {
@@ -171,7 +223,8 @@ export interface GameAnalytics {
 export interface LockedPeriodSelection {
   id: string;
   gameId: GameId;
-  periodKey: string; // Latest recorded official draw date (YYYY-MM-DD)
+  periodKey: string; // Target draw date (YYYY-MM-DD) for this generated draw
+  basedOnDrawDate?: string; // Latest official draw date used as input
   nextDrawDate: string | null; // Target upcoming draw date (YYYY-MM-DD)
   whiteBalls: number[];
   bonusBall: number;
@@ -231,6 +284,7 @@ export interface AiPeriodSynthesisResult {
   periodLabel: string;
   drawsAnalyzed: number;
   latestDrawDate: string | null;
+  targetDrawDate?: string | null;
   whiteBalls: number[];
   bonusBall: number;
   sum: number;

@@ -32,10 +32,8 @@ export const AiPeriodSynthesis: React.FC<AiPeriodSynthesisProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
-    if (initialLockedSyntheses) {
-      setResultsByPeriod(initialLockedSyntheses);
-    }
-  }, [initialLockedSyntheses]);
+    setResultsByPeriod(initialLockedSyntheses ?? {});
+  }, [initialLockedSyntheses, nextDrawDate]);
 
   const isMega = gameId === 'megamillions';
   const bonusVariant = isMega ? 'mega' : 'power';
@@ -90,11 +88,11 @@ export const AiPeriodSynthesis: React.FC<AiPeriodSynthesisProps> = ({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1 max-w-2xl">
           <h3 className="text-base font-semibold text-slate-100">
-            AI Period Statistical Synthesis
+            AI Next-Draw Statistical Synthesis
           </h3>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Uses Gemini AI to synthesize one single locked {gameName} combination for the selected
-            historical window—persisted until the next official drawing period.
+            Uses Gemini AI to synthesize one locked {gameName} combination for the upcoming draw
+            using the selected lookback window—resets automatically for the next draw.
           </p>
         </div>
 
@@ -148,8 +146,8 @@ export const AiPeriodSynthesis: React.FC<AiPeriodSynthesisProps> = ({
         </div>
 
         <p className="text-xs text-slate-400 font-mono tabular-nums">
-          {nextDrawDate ? `Period lock until ${nextDrawDate}` : 'Locked per draw period'}
-          {synthesizedPeriods.length > 0 ? ` · ${synthesizedPeriods.length}/3 windows locked` : ''}
+          {nextDrawDate ? `Draw lock: ${nextDrawDate} · resets next draw` : 'Locked per draw · resets next draw'}
+          {synthesizedPeriods.length > 0 ? ` · ${synthesizedPeriods.length}/3 lenses generated` : ''}
         </p>
       </div>
 
@@ -283,7 +281,7 @@ export const AiPeriodSynthesis: React.FC<AiPeriodSynthesisProps> = ({
         </div>
       ) : (
         <p className="text-xs text-slate-500">
-          Synthesize once to lock a single AI-analyzed combination for the active draw period.
+          Synthesize once to lock an AI-analyzed combination for the upcoming draw. Resets automatically for the next draw.
         </p>
       )}
     </div>
